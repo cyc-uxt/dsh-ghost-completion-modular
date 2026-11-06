@@ -30,16 +30,17 @@
   "files": [
     "assets",
     "locale",
-    "src/index.js",
-    "src/engine.js",
-    "src/client.js",
-    "tests/engine.test.mjs",
+    "packs",
+    "src",
+    "tests",
+    "scripts/build-client.mjs",
     "cordis.patch.yml",
     "dsh.plugin.json",
     "package.json"
   ],
   "scripts": {
-    "test": "node --test tests/engine.test.mjs"
+    "build": "node scripts/build-client.mjs",
+    "test": "node --test \"tests/*.test.mjs\" && node tests/client-smoke.mjs"
   },
   "keywords": [
     "dsh",

@@ -14,13 +14,26 @@ DSH Web GUI 插件：聊天输入框的「幽灵补全」——Copilot 式淡色
 
 ## 结构
 
-- `src/index.js` 服务端半：词库+预测+建议+探针+指标等 API
-- `src/client.js` 客户端半：虚影渲染/文本模型/键盘状态机/学习
-- `src/engine.js`   纯逻辑引擎（可单测）
-- `assets/`         内置词库与来源说明
-- `packs/`          社区词包目录（放入即用）
-- `tests/`          55 项回归（引擎/文本模型/词包/视角改写/客户端冒烟）
-- `docs/`           问题与改进汇总（含实测记录与经验教训）
+- `src/index.js`     宿主入口：注册 `/api` 路由、绑定 `llm` 服务
+- `src/server/`      宿主半模块：词库/社区包/路由发现/提示词/候选清洗/预测/建议/探针/指标
+- `src/client/`      浏览器半模块：虚影状态机/文本模型/预测/建议/设置卡片/存储/配置
+- `src/client.js`    浏览器**产物**（`npm run build` 生成，勿手改）
+- `src/shared/engine.js` 纯逻辑引擎（可单测；客户端构建时内联同一份代码）
+- `assets/`          内置词库与来源说明
+- `packs/`           社区词包目录（放入即用）
+- `tests/`           71 项回归（引擎/文本模型/词包/视角改写/回退/回显/构建/客户端冒烟）
+- `docs/`            问题与改进汇总；`docs/MODULES.md` 是模块地图
+
+模块边界、依赖约定与「为什么客户端要构建」见 [docs/MODULES.md](docs/MODULES.md)。
+
+## 开发
+
+```bash
+npm run build   # 改完 src/client/** 或 src/shared/engine.js 后重建 src/client.js
+npm test        # 71 条断言 + 客户端冒烟（含产物新鲜度检查）
+```
+
+宿主半是原生 ESM，改完不需要构建。
 
 ## 安装
 

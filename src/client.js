@@ -1,84 +1,88 @@
 /**
- * dsh-ghost-completion — client half (plain JavaScript, no build step).
+ * dsh-ghost-completion — client half (GENERATED — do not edit).
  *
- * Copilot-style ghost text for the DSH chat composer:
+ * Source of truth: src/client/*.js (one concern per file) + src/shared/engine.js.
+ * Rebuild with: npm run build
  *
- *   the composer is a CONTENTEDITABLE rich editor ([data-composer-input] with
- *   role="textbox" — NOT a <textarea>; verified against the live DOM). The
- *   ghost is a position:fixed pale span parked at the caret's client rect
- *   (Selection.getRangeAt(0).getBoundingClientRect()), repositioned on every
- *   recalc. TAB accepts the visible candidate and cycles through the rest by
- *   replacing the previously inserted span (range selection +
- *   execCommand('insertText'), the React-friendly input path); ESC dismisses
- *   until typing resumes.
+ * The DSH browser graph resolves exactly one bundle per package, so the modules
+ * below are concatenated into this single factory at build time. Each module is
+ * a plain GC.define(id, factory) registration; nothing here is transformed.
  *
- * Data surfaces:
- *   GET <mount>/dsh-ghost-completion/api/dicts (same origin — document.baseURI
- *   relative, mirroring dsh-ide-git's API_BASE comment) feeds the builtin
- *   dictionary; personal tokens learned from SENT messages live in
- *   localStorage and always outrank it.
- *
- * Mounting: the module registers ONE overlay seat through the
- * dsh-client-ui-slots bridge (effect() lives on the injected slotCtx scope,
- * same pattern as dsh-ide-git's composer pill):
- *
- *   conversation.input.overlay — a pass-through component hanging
- *   [data-ghost-layer] inside [data-composer-overlay]; from there plain DOM
- *   work (a MutationObserver keeps re-attaching to whatever editor the host
- *   rebuilds on session switches and reconnects) drives the ghost.
- *
- * Everything is React.createElement — the factory requires react only.
- * The engine algorithms (tokenize / index / complete) are INLINED here since
- * the client graph must not open sibling files; src/engine.js holds the same
- * code for the Node test suite.
+ * The composer is a CONTENTEDITABLE rich editor ([data-composer-input], NOT a
+ * textarea). The ghost is a position:fixed pale span parked at the caret's
+ * client rect, repositioned on every recalc. TAB accepts the visible candidate
+ * and cycles the rest; ESC dismisses until typing resumes.
  */
 window.__ModuleLoader__.load({
   id: 'dsh-ghost-completion',
-  factory: (require) => {
-    const React = require('react')
-    const E = React.createElement
-    const useRef = React.useRef
-    const useEffect = React.useEffect
+  factory: (hostRequire) => {
+    const GC = (function () {
+      const definitions = Object.create(null)
+      const cache = Object.create(null)
+      function require(id) {
+        const cached = cache[id]
+        if (cached !== undefined) return cached
+        const factory = definitions[id]
+        if (factory === undefined) return hostRequire(id)
+        cache[id] = factory(require, {})
+        return cache[id]
+      }
+      function define(id, factory) {
+        if (definitions[id] !== undefined) throw new Error('duplicate client module: ' + id)
+        definitions[id] = factory
+      }
+      return { define, require }
+    })()
 
-    const NS = 'dsh-ghost-completion'
-    const SETTINGS_KEY = 'dsh-ghost-completion'
-    const LS_CUSTOM = NS + '.custom.v1'
-    /* API base is MOUNT-RELATIVE (no leading slash): fetch resolves it against
-       document.baseURI, which dsh serves as the mount the page was loaded from
-       — the origin root, or a prefix-stripping proxy's sub-path. */
-    const API_BASE = NS + '/api'
-    const LS_LEARNED = NS + '.learned.v1'
-    const LS_ENABLED = NS + '.enabled'
-    const LS_ACCEPTED = NS + '.accepted.v1'
-    const LEARNED_CAP = 500
-    const ACCEPTED_CAP = 2000
-    const WRITE_THROTTLE_MS = 2000
-    const RECALC_DEBOUNCE_MS = 60
-    const RESCAN_THROTTLE_MS = 120
-    const GHOST_MAX_CHARS = 120 /* 虚影单行最多展示的字符数, 超出截断加 '…' */
-    const PREDICT_IDLE_MS = 400       /* 词库未命中时, 停顿多久才发模型预测 */
-    const PREDICT_MIN_PREFIX = 2      /* 太短的输入不值得一次模型调用 */
-    const PREDICT_CACHE_MAX = 50
-    const GHOST_COLOR_LOCAL = 'var(--dsw-alias-fg-muted, rgba(128,128,128,.55))'
-    const GHOST_COLOR_LLM = 'var(--dsw-alias-accent-muted, rgba(96,140,215,.6))' /* 模型预测用偏蓝灰区分 */
-    const GHOST_COLOR_SUGGEST = 'var(--dsw-alias-fg-muted, rgba(150,120,60,.65))' /* 回合建议用暖色区分 */
+    /* ---- shared verbatim: src/shared/engine.js ---- */
+    GC.define('engine', function (require) {
+      'use strict'
+    /**
+     * dsh-ghost-completion — pure completion engine (Node, no DOM).
+     *
+     * This module is deliberately free of browser/DOM dependencies so the Node
+     * test suite (tests/engine.test.mjs) can exercise the exact matching rules the
+     * browser half (src/client.js, where the same algorithms are inlined because
+     * the DSH client graph may not resolve sibling files from there) relies on.
+     *
+     * Three builtin dictionary layers, matched against the token in front of the
+     * caret:
+     *   commands     — slash instructions ("/build-cmake …"), searched EXCLUSIVELY
+     *                  when the typed token is a bare "/"
+     *   constraints  — prompt-writing constraint phrases
+     *   nouns        — general work-domain nouns
+     * plus a fourth pseudo-layer "learned" built from the user's own sent
+     * messages; learned entries always outrank the builtin layers.
+     */
 
-    /* ======================================================================
-       Inlined engine — SAME algorithms as src/engine.js (kept behaviorally
-       identical): normalizeText / tokenizeForLearning / buildIndex /
-       locateToken / matchCandidate / complete.
-       ====================================================================== */
-
+    /* The CJK ideograph ranges used everywhere below: U+3007 (ideographic zero),
+       U+3400-U+4DBF (Extension A) and U+4E00-U+9FFF (URO). */
     const CJK_SEGMENT_RE = /[\u3007\u3400-\u4dbf\u4e00-\u9fff]+/g
     const CJK_TAIL_RE = /[\u3007\u3400-\u4dbf\u4e00-\u9fff]+$/
     const ASCII_TOKEN_RE = /[\w/]+$/
+
+    const LAYERS = ['learned', 'commands', 'constraints', 'nouns']
+
     const LAYER_WEIGHT = { learned: 0, commands: 1, constraints: 2, nouns: 3 }
 
+    /** Case folding: lower-casing is the only normalization matching needs. */
     function normalizeText(s) {
       return String(s === undefined || s === null ? '' : s).toLowerCase()
     }
 
-    function inlineTokenizeForLearning(text) {
+    /**
+     * Tokenize a sent message for the learning store.
+     *
+     *  - CJK runs: a whole run of length 2..12 is kept; runs of length 3..8 are
+     *    additionally split into overlapping 2-grams so frequent short phrases
+     *    settle into the learned layer too. Runs longer than 12 chars (raw text
+     *    blobs, not phrases) are ignored; lone CJK characters are noise, ignored.
+     *  - ASCII words: /[\w/]+/ — a leading "/" is preserved so slash instructions
+     *    the user actually typed can be learned. A lone "/" is not a token.
+     *
+     * Returns the tokens in first-occurrence order, 同条去重.
+     */
+    function tokenizeForLearning(text) {
       const raw = typeof text === 'string' ? text : String(text === undefined || text === null ? '' : text)
       const out = []
       const seen = new Set()
@@ -102,10 +106,24 @@ window.__ModuleLoader__.load({
       return out
     }
 
-    function inlineBuildIndex(builtin, learned) {
+    /**
+     * Merge the builtin dictionary { nouns, constraints, commands } with a learned
+     * store { text: { count, last } } into one candidate list.
+     *
+     *  - Builtin entries may be plain strings or objects shaped { text, ... }
+     *    (the shipped assets/builtin-dicts.json uses annotated objects; only
+     *    .text is indexed).
+     *  - Dedupe is by normalizeText(text); the learned layer wins, so a builtin
+     *    entry the user already has history for appears exactly once, as learned.
+     *  - Returns [{ text, layer, weight, count, last }]; final ranking happens in
+     *    complete().
+     */
+    function buildIndex(builtin, learned) {
       const out = []
       const seen = new Set()
-      const learnObj = learned !== undefined && learned !== null && typeof learned === 'object' && !Array.isArray(learned) ? learned : {}
+      const learnObj = learned !== undefined && learned !== null && typeof learned === 'object' && !Array.isArray(learned)
+        ? learned
+        : {}
       for (const entry of Object.entries(learnObj)) {
         const text = entry[0]
         const meta = entry[1]
@@ -123,7 +141,9 @@ window.__ModuleLoader__.load({
           last: Number.isFinite(last) ? last : 0,
         })
       }
-      const base = builtin !== undefined && builtin !== null && typeof builtin === 'object' && !Array.isArray(builtin) ? builtin : {}
+      const base = builtin !== undefined && builtin !== null && typeof builtin === 'object' && !Array.isArray(builtin)
+        ? builtin
+        : {}
       for (const layer of ['commands', 'constraints', 'nouns']) {
         const list = base[layer]
         if (!Array.isArray(list)) continue
@@ -141,6 +161,7 @@ window.__ModuleLoader__.load({
       return out
     }
 
+    /** Longest common (already folded) prefix length of a and b. */
     function commonPrefixLength(a, b) {
       const limit = Math.min(a.length, b.length)
       let i = 0
@@ -148,7 +169,18 @@ window.__ModuleLoader__.load({
       return i
     }
 
-    function inlineLocateToken(value, caret) {
+    /**
+     * Locate the completion token in front of the caret.
+     *
+     *  - ASCII token: the trailing /[\w/]+/ run. When that run STARTS with "/"
+     *    (i.e. the caret sits directly after a freshly typed slash whose slash is
+     *    the token's first character), only the commands layer is searched.
+     *  - CJK token: the consecutive ideograph run in front of the caret.
+     *  - Anything else (empty caret, trailing whitespace, punctuation) -> null.
+     *
+     * Returns { token, start, commandOnly } — start indexes into `value`.
+     */
+    function locateToken(value, caret) {
       if (caret <= 0) return null
       const before = value.slice(0, caret)
       if (before.trim() === '') return null
@@ -165,17 +197,34 @@ window.__ModuleLoader__.load({
       return null
     }
 
-    function inlineMatchCandidate(cand, token, commandOnly) {
+    /**
+     * Match one candidate ({ text, layer, ... }) against a located token.
+     * Returns { insert, kind } with kind 0 = 完全前缀(大小写不敏感),
+     * kind 1 = anchored subsequence ("fuzzy"), or null when no match.
+     *
+     * insert is the candidate tail with the typed portion stripped: for a prefix
+     * match the candidate text minus the common run with the typed token; for
+     * fuzzy the candidate text after the greedy subsequence match (accepting
+     * reproduces a continuation, not necessarily the exact candidate — fuzzy
+     * candidates rank below exact prefixes and exist for per-layer depth).
+     */
+    function matchCandidate(cand, token, commandOnly) {
       const normToken = normalizeText(token)
       const normCand = normalizeText(cand.text)
       if (normCand === '' || normToken === '') return null
       if (commandOnly && cand.layer !== 'commands') return null
+      /* Off command mode the slash must be TYPED to open a command: a plain word
+         like "serial" never grows into "/serial" and vice versa. */
       if (!commandOnly && normCand.charAt(0) === '/' && normToken.charAt(0) !== '/') return null
+      /* Exact prefix (case-insensitive) — the honest path. */
       const lcp = commonPrefixLength(normToken, normCand)
       if (lcp === normToken.length) {
         const insert = cand.text.slice(lcp)
         return insert === '' ? null : { insert, kind: 0 }
       }
+      /* Fuzzy tier: anchored greedy subsequence FROM the candidate start. The
+         candidate's first character must equal the token's first character, so a
+         one-character token degrades to plain prefix matching and never floods. */
       if (normCand.charCodeAt(0) !== normToken.charCodeAt(0)) return null
       let pos = 1
       for (let i = 1; i < normToken.length; i++) {
@@ -183,23 +232,83 @@ window.__ModuleLoader__.load({
         if (found === -1) return null
         pos = found + 1
       }
-      if (pos >= normCand.length) return null
+      if (pos >= normCand.length) return null /* greedy match consumed it all */
       return { insert: cand.text.slice(pos), kind: 1 }
     }
 
-    function inlineComplete(index, text, caret) {
+    /**
+     * qualityBoost(result) — the flywheel's sort key, applied BETWEEN exactness
+     * (kind) and the static tier weight:
+     *
+     *   accepted > 0   -> 1000 + accepted   (个人接受热度可以跨越层级冒泡)
+     *   shown >= 8 且从未被接受 -> -1000     (反复展示却从不被选的条目沉底, 不删除)
+     *   其他            -> 0
+     */
+    function qualityBoost(result) {
+      const accepted = result === undefined || result === null ? 0 : Number(result._accepted) || 0
+      if (accepted > 0) return 1000 + Math.min(accepted, 100)
+      const shown = result === undefined || result === null ? 0 : Number(result._shown) || 0
+      return shown >= 8 ? -1000 : 0
+    }
+
+    /**
+     * applyQuality(index, stats) — annotate candidates with personal acceptance
+     * statistics so complete() can rank by the flywheel.
+     *
+     * index  candidates as produced by buildIndex()
+     * stats  { [normalizedText]: { shown, accepted, layer, last } } — the accepted
+     *        store from the browser (localStorage), passed through unchanged
+     *
+     * Returns a NEW candidate array with _accepted/_shown attached; the input is
+     * never mutated.
+     */
+    function applyQuality(index, stats) {
+      const list = Array.isArray(index) ? index : []
+      const table = stats !== undefined && stats !== null && typeof stats === 'object' && !Array.isArray(stats) ? stats : {}
+      return list.map((cand) => {
+        if (cand === undefined || cand === null || typeof cand !== 'object' || typeof cand.text !== 'string') return cand
+        const key = normalizeText(cand.text)
+        const stat = table[key]
+        const accepted = stat !== undefined && stat !== null && typeof stat === 'object' && Number.isFinite(Number(stat.accepted)) ? Number(stat.accepted) : 0
+        const shown = stat !== undefined && stat !== null && typeof stat === 'object' && Number.isFinite(Number(stat.shown)) ? Number(stat.shown) : 0
+        const annotated = Object.assign({}, cand)
+        annotated._accepted = accepted
+        annotated._shown = shown
+        return annotated
+      })
+    }
+
+    /**
+     * complete(index, text, caret) — the main entry.
+     *
+     * index   candidates as produced by buildIndex()
+     * text    the textarea content (or any string)
+     * caret   caret offset; defaults to the end of text
+     *
+     * Returns the sorted候选 list [{ insert, layer }] ready for ghost display and
+     * TAB cycling:
+     *   - the token in front of the caret drives matching; an empty/whitespace
+     *     prefix answers []
+     *   - exact prefix matches rank above fuzzy subsequence guesses
+     *   - order inside a tier: 个人学习命中 > 层级(commands > constraints > nouns)
+     *     > learned count(降序) > text 更短 > 字典序
+     *   - per layer at most 5 candidates, at most 8 in total
+     *   - candidates whose insert would be empty (already fully typed) are
+     *     dropped — fully-typed candidates never ghost.
+     */
+    function complete(index, text, caret) {
       const value = typeof text === 'string' ? text : ''
       let at = caret === undefined || caret === null ? value.length : Number(caret)
       if (!Number.isFinite(at)) at = value.length
       at = Math.max(0, Math.min(Math.floor(at), value.length))
-      const token = inlineLocateToken(value, at)
+      const token = locateToken(value, at)
       if (token === null) return []
       const candList = Array.isArray(index) ? index : []
       const results = []
       const seenKey = new Set()
       for (const cand of candList) {
         if (cand === undefined || cand === null || typeof cand !== 'object' || typeof cand.text !== 'string' || cand.text === '') continue
-        const m = inlineMatchCandidate(cand, token.token, token.commandOnly === true)
+        const m = matchCandidate(cand, token.token, token.commandOnly === true)
         if (m === null) continue
         if (m.insert === '') continue
         const key = normalizeText(cand.text)
@@ -213,20 +322,23 @@ window.__ModuleLoader__.load({
           count: cand.count === undefined ? 0 : Number(cand.count) || 0,
           last: cand.last === undefined ? 0 : Number(cand.last) || 0,
           text: cand.text,
+          /* 数据飞轮: applyQuality() 注入的个人接受/展示统计 */
           _accepted: cand._accepted === undefined ? 0 : Number(cand._accepted) || 0,
           _shown: cand._shown === undefined ? 0 : Number(cand._shown) || 0,
         })
       }
+      /* sort: kind(完全前缀 > 子序列模糊)；个人接受热度(飞轮) > 层级；count；更短；字典序 */
       results.sort((a, b) => {
         if (a.kind !== b.kind) return a.kind - b.kind
-        const boostA = inlineQualityBoost(a)
-        const boostB = inlineQualityBoost(b)
+        const boostA = qualityBoost(a)
+        const boostB = qualityBoost(b)
         if (boostA !== boostB) return boostB - boostA
         if (a.weight !== b.weight) return a.weight - b.weight
         if (a.count !== b.count) return b.count - a.count
         if (a.text.length !== b.text.length) return a.text.length - b.text.length
         return a.text < b.text ? -1 : (a.text > b.text ? 1 : 0)
       })
+      /* caps: ≤5 per layer, ≤8 in total, taken in the sorted order TAB cycles */
       const perLayer = new Map()
       const capped = []
       for (const result of results) {
@@ -240,9 +352,20 @@ window.__ModuleLoader__.load({
       return capped
     }
 
-    /* ---- direction layer (会话方向感知, 与 src/engine.js 行为一致) ---- */
-
-    function inlineDetectDirection(directions, tokens) {
+    /**
+     * detectDirection(directions, tokens) — session-aware direction detection.
+     *
+     * directions  the `directions` object from builtin-dicts.json
+     *             ({ openingHints, domains: [{ id, name, signals, stages }] })
+     * tokens      iterable of the session's tokens (user-typed words/phrases,
+     *             lowercase not required — matching normalizes both sides)
+     *
+     * The domain with the most signal hits wins. Inside it, the FURTHEST stage
+     * whose keywords hit any token marks progress; `nextStage` is the trajectory's
+     * next station (the "下一站" the user is likely heading to). Returns null when
+     * nothing matches.
+     */
+    function detectDirection(directions, tokens) {
       if (directions === undefined || directions === null || typeof directions !== 'object') return null
       const domains = Array.isArray(directions.domains) ? directions.domains : []
       const tokenList = [...(tokens || [])].map((token) => String(token).toLowerCase()).filter((token) => token !== '')
@@ -280,7 +403,77 @@ window.__ModuleLoader__.load({
       }
     }
 
-    function inlineDirectionCandidates(directions, tokens, sendCount) {
+    /**
+     * directionCandidates(directions, tokens, sendCount) — the per-session extra
+     * candidate rows the direction layer contributes on top of the static tiers.
+     *
+     *   sendCount <= 0  (新窗口)  -> the opening priors: role-setting / background
+     *                               constraints users typically open with
+     *   otherwise                -> the detected trajectory's NEXT-stage suggestions
+     *                               ("写完外设代码 → 你大概率想要屏幕/LVGL")
+     *
+     * Returns [{ text, layer: 'direction', weight }] — weight 1 = commands tier,
+     * so these outrank constraints/nouns but never learned hits. Empty when no
+     * direction applies.
+     */
+    /**
+     * parseExternalWordlist(raw, fileName) — 解析用户自己整理的提示词文件。
+     *
+     * 支持:
+     *   .txt / .md   每行一条, # 与 // 开头为注释
+     *   .csv         取第一列
+     *   .json        字符串数组 / {nouns,constraints,commands} / ghost-pack({dicts:{...}})
+     *
+     * 返回 [{ text, layer, source }]; 同文件内按 normalizeText 去重, 空行与超长行丢弃。
+     * (浏览器半有一份行为一致的内联实现, 这里供测试与打包)
+     */
+    function parseExternalWordlist(raw, fileName) {
+      const out = []
+      const seen = new Set()
+      const source = 'import:' + String(fileName === undefined || fileName === null ? 'file' : fileName).slice(0, 40)
+      const push = (text, layer) => {
+        if (typeof text !== 'string') return
+        const value = text.trim().replace(/^[-*•]\s*/, '')
+        if (value === '' || value.length > 120) return
+        const key = normalizeText(value)
+        if (seen.has(key)) return
+        seen.add(key)
+        out.push({ text: value, layer: typeof layer === 'string' && layer !== '' ? layer : 'custom', source })
+      }
+      const trimmed = String(raw === undefined || raw === null ? '' : raw).trim()
+      if (trimmed === '') return out
+      if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+        try {
+          const parsed = JSON.parse(trimmed)
+          if (Array.isArray(parsed)) {
+            for (const item of parsed) push(typeof item === 'string' ? item : (item !== null && typeof item === 'object' && typeof item.text === 'string' ? item.text : ''))
+            if (out.length > 0) return out
+          } else if (parsed !== null && typeof parsed === 'object') {
+            const dicts = parsed.dicts !== null && parsed.dicts !== undefined && typeof parsed.dicts === 'object' ? parsed.dicts : parsed
+            for (const layer of ['nouns', 'constraints', 'commands']) {
+              if (!Array.isArray(dicts[layer])) continue
+              for (const item of dicts[layer]) {
+                push(typeof item === 'string' ? item : (item !== null && typeof item === 'object' && typeof item.text === 'string' ? item.text : ''), layer)
+              }
+            }
+            if (Array.isArray(parsed.entries)) {
+              for (const item of parsed.entries) push(typeof item === 'string' ? item : (item !== null && typeof item === 'object' && typeof item.text === 'string' ? item.text : ''))
+            }
+            if (out.length > 0) return out
+          }
+        } catch (error) {
+          void error /* 不是合法 JSON: 退化成逐行 */
+        }
+      }
+      for (const line of trimmed.split(/\r?\n/)) {
+        const text = line.trim()
+        if (text === '' || text.startsWith('#') || text.startsWith('//')) continue
+        push(text.split(',')[0])
+      }
+      return out
+    }
+
+    function directionCandidates(directions, tokens, sendCount) {
       if (directions === undefined || directions === null || typeof directions !== 'object') return []
       const out = []
       const pushAll = (list) => {
@@ -293,56 +486,272 @@ window.__ModuleLoader__.load({
         pushAll(Array.isArray(directions.openingHints) ? directions.openingHints : [])
         return out
       }
-      const direction = inlineDetectDirection(directions, tokens)
+      const direction = detectDirection(directions, tokens)
       if (direction === null) return []
       const stage = direction.nextStage !== null && direction.nextStage !== undefined ? direction.nextStage : direction.stage
       if (stage !== null && stage !== undefined && Array.isArray(stage.suggest)) pushAll(stage.suggest)
       return out
     }
 
-    /* ---- 数据飞轮质量注入 (与 src/engine.js 的 applyQuality 行为一致) ---- */
 
-    function inlineApplyQuality(index, stats) {
-      const list = Array.isArray(index) ? index : []
-      const table = stats !== undefined && stats !== null && typeof stats === 'object' && !Array.isArray(stats) ? stats : {}
-      return list.map((cand) => {
-        if (cand === undefined || cand === null || typeof cand !== 'object' || typeof cand.text !== 'string') return cand
-        const key = normalizeText(cand.text)
-        const stat = table[key]
-        const accepted = stat !== undefined && stat !== null && typeof stat === 'object' && Number.isFinite(Number(stat.accepted)) ? Number(stat.accepted) : 0
-        const shown = stat !== undefined && stat !== null && typeof stat === 'object' && Number.isFinite(Number(stat.shown)) ? Number(stat.shown) : 0
-        const annotated = Object.assign({}, cand)
-        annotated._accepted = accepted
-        annotated._shown = shown
-        return annotated
-      })
+      return { LAYERS, normalizeText, tokenizeForLearning, buildIndex, locateToken, applyQuality, complete, detectDirection, parseExternalWordlist, directionCandidates }
+    })
+
+    /* ---- src/client/constants.js ---- */
+    GC.define('constants', function () {
+      'use strict'
+
+      const NS = 'dsh-ghost-completion'
+      const SETTINGS_KEY = 'dsh-ghost-completion'
+      /* API base is MOUNT-RELATIVE (no leading slash): fetch resolves it against
+         document.baseURI, which dsh serves as the mount the page was loaded from —
+         the origin root, or a prefix-stripping proxy's sub-path. */
+      const API_BASE = NS + '/api'
+
+      const LS_LEARNED = NS + '.learned.v1'
+      const LS_ENABLED = NS + '.enabled'
+      const LS_ACCEPTED = NS + '.accepted.v1'
+      const LS_CUSTOM = NS + '.custom.v1'
+      const LS_KEYS = NS + '.keys.v1'
+      const LS_MODEL = NS + '.model.v1'
+      const LS_ROUTE = NS + '.route.v1'
+      const LS_FALLBACK = NS + '.fallback.v1'
+      const LS_LAYERS = NS + '.layers.v1'
+
+      const LEARNED_CAP = 500
+      const ACCEPTED_CAP = 2000
+      const WRITE_THROTTLE_MS = 2000
+      const RECALC_DEBOUNCE_MS = 60
+      const RESCAN_THROTTLE_MS = 120
+      const GHOST_MAX_CHARS = 120
+      const PREDICT_IDLE_MS = 400
+      const PREDICT_MIN_PREFIX = 2
+      const PREDICT_CACHE_MAX = 50
+
+      const GHOST_COLOR_LOCAL = 'var(--dsw-alias-fg-muted, rgba(128,128,128,.55))'
+      const GHOST_COLOR_LLM = 'var(--dsw-alias-accent-muted, rgba(96,140,215,.6))'
+      const GHOST_COLOR_SUGGEST = 'var(--dsw-alias-fg-muted, rgba(150,120,60,.65))'
+
+      return {
+        NS, SETTINGS_KEY, API_BASE,
+        LS_LEARNED, LS_ENABLED, LS_ACCEPTED, LS_CUSTOM, LS_KEYS, LS_MODEL,
+        LS_ROUTE, LS_FALLBACK, LS_LAYERS,
+        LEARNED_CAP, ACCEPTED_CAP, WRITE_THROTTLE_MS, RECALC_DEBOUNCE_MS,
+        RESCAN_THROTTLE_MS, GHOST_MAX_CHARS, PREDICT_IDLE_MS, PREDICT_MIN_PREFIX,
+        PREDICT_CACHE_MAX, GHOST_COLOR_LOCAL, GHOST_COLOR_LLM, GHOST_COLOR_SUGGEST,
+      }
+    })
+
+    /* ---- src/client/runtime.js ---- */
+    GC.define('runtime', function (require) {
+      'use strict'
+      const { NS } = require('constants')
+
+      /** Render any thrown value as a message string. */
+      function messageOf(error) {
+        return error instanceof Error ? error.message : String(error)
+      }
+
+      /** Self-check snapshot for window.__ghostCompletion.diag(). */
+      const diagState = { lastPredictAt: 0, lastPrefixLen: 0, lastTranscriptCount: 0, lastTranscriptChars: 0, lastCandidates: 0, lastError: '' }
+      /** Turn-suggestion pipeline diagnostics (module scope: bridge and console read it). */
+      const suggestDiag = { lastTrigger: '', lastRequestAt: 0, lastOk: false, lastCount: 0, lastError: '' }
+      /** Hooks the mounted overlay publishes for the debug bridge. */
+      const refs = { suggestManual: null, dumpState: null }
+      /** The builtin index must be rebuilt after learned/accepted/dictionary changes. */
+      let indexDirty = true
+
+      function markIndexDirty() { indexDirty = true }
+      function takeIndexDirty() {
+        if (indexDirty === false) return false
+        indexDirty = false
+        return true
+      }
+      function dispatchDictsChanged() {
+        window.dispatchEvent(new Event(NS + ':dicts'))
+      }
+
+      return { messageOf, diagState, suggestDiag, refs, markIndexDirty, takeIndexDirty, dispatchDictsChanged }
+    })
+
+    /* ---- src/client/text-model.js ---- */
+    GC.define("text-model", function (require) {
+      'use strict'
+    /* Editor plain-text model: the offsets below count TEXT-NODE characters
+       only (no synthetic block newlines), so token matching on the tail and
+       offset→Range conversion stay mutually consistent. */
+
+    /* placeholder 是渲染在 contenteditable 内部的灰色文字, 不是用户内容:
+       不排除它, "输入框为空"永远不成立, 回合建议也就永远不触发。 */
+    function isPlaceholderNode(node) {
+      try {
+        let element = node.parentElement
+        if (element === null || element === undefined) {
+          element = node.parentNode !== null && node.parentNode.nodeType === 1 ? node.parentNode : null
+        }
+        if (element === null) return false
+        return element.closest('[data-composer-placeholder], [class*="placeholder"], [class*="Placeholder"]') !== null
+      } catch (error) {
+        void error
+        return false
+      }
     }
 
-    function inlineQualityBoost(result) {
-      const accepted = result === undefined || result === null ? 0 : Number(result._accepted) || 0
-      if (accepted > 0) return 1000 + Math.min(accepted, 100)
-      const shown = result === undefined || result === null ? 0 : Number(result._shown) || 0
-      return shown >= 8 ? -1000 : 0
+    function collectTextNodes(root) {
+      const out = []
+      try {
+        const walker = document.createTreeWalker(root, window.NodeFilter ? window.NodeFilter.SHOW_TEXT : 4, null, false)
+        let current = walker.nextNode()
+        while (current !== null) {
+          if (isPlaceholderNode(current) === false) out.push(current)
+          current = walker.nextNode()
+        }
+      } catch (error) {
+        void error
+      }
+      return out
     }
 
-    /* ======================================================================
-       Module-level shared state: builtin dictionary, learned store, index.
-       Multiple mounted seats share them; each mount keeps its per-composer
-       DOM work inside its own effect closure.
-       ====================================================================== */
+    /* 文本模型: 文本节点之外, 还要把 <br> 和块级元素边界计成换行。
+       否则换行后的光标偏移会映射回上一行 —— 表现为"换行后没预测、
+       预测还停在换行前、Tab 把文字插到上一行"。 */
+    function buildTextModel(editor) {
+      const atoms = []
+      const boundaryOf = new Map()
+      let total = 0
+      const boundaryList = (element) => {
+        let list = boundaryOf.get(element)
+        if (list === undefined) {
+          list = new Array(element.childNodes.length + 1).fill(0)
+          boundaryOf.set(element, list)
+        }
+        return list
+      }
+      const pushText = (node) => {
+        const len = node.data.length
+        if (len === 0) return
+        atoms.push({ kind: 'text', node, start: total, end: total + len })
+        total += len
+      }
+      const pushBreak = (parent, index, after) => {
+        atoms.push({ kind: 'break', parent, index, after: after === undefined ? null : after, start: total, end: total + 1 })
+        total += 1
+      }
+      const walk = (element) => {
+        const list = boundaryList(element)
+        const children = element.childNodes
+        for (let i = 0; i < children.length; i++) {
+          const child = children[i]
+          if (child.nodeType === 3) {
+            list[i] = total
+            pushText(child)
+            continue
+          }
+          if (child.nodeType !== 1) continue
+          if (isPlaceholderNode(child)) continue
+          if (child.tagName === 'BR') {
+            list[i] = total
+            pushBreak(element, i + 1)
+            continue
+          }
+          let display = 'block'
+          try { display = window.getComputedStyle(child).display } catch (error) { void error }
+          const isBlock = display !== 'inline' && display !== 'inline-block' && display !== 'contents' && display !== 'none'
+          if (!isBlock) {
+            list[i] = total
+            walk(child)
+            continue
+          }
+          /* 块级子节点前先补一个换行(与上一行分隔), 边界值取换行之后,
+             这样光标落在块首时映射到"新行的开头"。 */
+          if (total > 0) pushBreak(element, i, { parent: child, index: 0 })
+          list[i] = total
+          /* Lexical 的空白行是 <p><br></p>: 只算一个换行, 否则偏移会漂移 */
+          const emptyLine = child.childNodes.length === 1 && child.firstChild !== null && child.firstChild.nodeName === 'BR'
+          if (emptyLine) {
+            const blockList = boundaryList(child)
+            blockList[0] = total
+            blockList[1] = total
+            continue
+          }
+          walk(child)
+        }
+        list[children.length] = total
+      }
+      walk(editor)
+      return { atoms, boundaryOf, total }
+    }
 
-    let builtinDicts = { version: 1, nouns: [], constraints: [], commands: [] }
-    let indexCache = null
-    let indexDirty = true
+    /* 光标 -> 纯文本偏移(含换行); -1 表示不在编辑器文本模型内 */
+    function caretCharOffset(model, range) {
+      const container = range.startContainer
+      const offset = range.startOffset
+      if (container.nodeType === 3) {
+        for (const atom of model.atoms) {
+          if (atom.kind === 'text' && atom.node === container) {
+            return atom.start + Math.min(offset, atom.node.data.length)
+          }
+        }
+        return -1
+      }
+      if (container.nodeType === 1) {
+        const list = model.boundaryOf.get(container)
+        if (list !== undefined && offset >= 0 && offset < list.length) return list[offset]
+        return model.total
+      }
+      return -1
+    }
 
-    /* ---- 会话级状态(仅内存, 页面刷新即清): 方向层与预测上下文的来源 ---- */
-    const sessionTexts = []   /* 最近发送的原文, 最多 5 条, 每条截尾 200 字符 */
-    const sessionTokens = new Set()
-    let sessionSendCount = 0
-    let dirEntryCache = null
-    let dirEntryCacheKey = -1
-    let dirInfoCache = null
+    /* 纯文本偏移 -> 编辑器内的折叠 Range(换行原子映射到相邻边界) */
+    function rangeAtOffset(editor, model, charOffset) {
+      const range = document.createRange()
+      const offset = Math.max(0, Math.min(charOffset, model.total))
+      for (const atom of model.atoms) {
+        if (offset < atom.start || offset > atom.end) continue
+        if (atom.kind === 'text') {
+          range.setStart(atom.node, Math.max(0, Math.min(offset - atom.start, atom.node.data.length)))
+        } else if (offset >= atom.end && atom.after !== null && atom.after !== undefined) {
+          /* 正好在换行之后: 落到下一段开头, 而不是上一段末尾 */
+          range.setStart(atom.after.parent, Math.min(atom.after.index, atom.after.parent.childNodes.length))
+        } else {
+          range.setStart(atom.parent, Math.min(atom.index, atom.parent.childNodes.length))
+        }
+        range.setEnd(range.startContainer, range.startOffset)
+        return range
+      }
+      const last = model.atoms[model.atoms.length - 1]
+      if (last !== undefined) {
+        if (last.kind === 'text') range.setStart(last.node, last.node.data.length)
+        else if (last.after !== null && last.after !== undefined) range.setStart(last.after.parent, Math.min(last.after.index, last.after.parent.childNodes.length))
+        else range.setStart(last.parent, Math.min(last.index, last.parent.childNodes.length))
+      } else {
+        range.setStart(editor, 0)
+      }
+      range.setEnd(range.startContainer, range.startOffset)
+      return range
+    }
 
+    function modelTextSlice(model, start, end) {
+      let out = ''
+      for (const atom of model.atoms) {
+        if (atom.end <= start) continue
+        if (atom.start >= end) break
+        if (atom.kind === 'break') { out += '\n'; continue }
+        const from = Math.max(0, start - atom.start)
+        const to = Math.min(atom.node.data.length, end - atom.start)
+        out += atom.node.data.slice(from, to)
+      }
+      return out
+    }
+
+      return { isPlaceholderNode, collectTextNodes, buildTextModel, caretCharOffset, rangeAtOffset, modelTextSlice }
+    })
+
+    /* ---- src/client/context.js ---- */
+    GC.define("context", function (require) {
+      'use strict'
+      const config = require('config')
+      const { loadRouteConfig } = config
     /* 从对话区摘真实上下文: [data-chat-flow] 下每行带 data-chat-flow-kind=
        user-message|assistant-message。宽容匹配(包含 user/assistant 即可),
        这是让预测真正"看见"上一轮结果的关键。 */
@@ -404,129 +813,19 @@ window.__ModuleLoader__.load({
       }
     }
 
-    /* 自查数据: 控制台 window.__ghostCompletion.diag() 可看预测链路真实状态 */
-    const diagState = { lastPredictAt: 0, lastPrefixLen: 0, lastTranscriptCount: 0, lastTranscriptChars: 0, lastCandidates: 0, lastError: '' }
-    /* 回合建议链路的诊断(模块作用域: 桥接与控制台都能读) */
-    const suggestDiag = { lastTrigger: '', lastRequestAt: 0, lastOk: false, lastCount: 0, lastError: '' }
-    /* 挂载时注册的手动触发(排查用) */
-    let suggestManualRef = null
-    /* 挂载时注册的运行时快照函数(排障用) */
-    let dumpStateRef = null
+      return { harvestTranscriptFrom, routeForRequest, currentSessionId, conversationRunning }
+    })
 
-    /* ---- 外部导入词库(用户自己的提示词文件) ----
-       支持 .txt/.md(每行一条)、.csv(取首列)、.json(字符串数组 / {nouns,constraints,commands} / ghost-pack)。
-       导入后存 localStorage, 作为 weight 1 的候选源(与指令层同级), 立刻参与补全。 */
-
-    let customEntries = loadCustomEntries()
-
-    function loadCustomEntries() {
-      try {
-        const raw = localStorage.getItem(LS_CUSTOM)
-        if (!raw) return []
-        const parsed = JSON.parse(raw)
-        if (parsed === null || typeof parsed !== 'object') return []
-        const list = Array.isArray(parsed.entries) ? parsed.entries : []
-        const out = []
-        const seen = new Set()
-        for (const item of list) {
-          if (item === null || typeof item !== 'object') continue
-          const text = typeof item.text === 'string' ? item.text.trim() : ''
-          if (text === '') continue
-          const key = normalizeText(text)
-          if (seen.has(key)) continue
-          seen.add(key)
-          out.push({ text, layer: typeof item.layer === 'string' ? item.layer : 'custom', source: typeof item.source === 'string' ? item.source : 'import' })
-        }
-        return out
-      } catch (error) {
-        void error
-        return []
-      }
-    }
-
-    function saveCustomEntries(entries) {
-      customEntries = entries
-      try { localStorage.setItem(LS_CUSTOM, JSON.stringify({ version: 1, entries })) } catch (error) { void error }
-      indexDirty = true
-    }
-
-    /* 解析导入文件内容 -> 词条数组 */
-    function parseImportText(raw, fileName) {
-      const out = []
-      const seen = new Set()
-      const push = (text, layer) => {
-        if (typeof text !== 'string') return
-        const value = text.trim().replace(/^[-*•]\s*/, '')
-        if (value === '' || value.length > 120) return
-        const key = normalizeText(value)
-        if (seen.has(key)) return
-        seen.add(key)
-        out.push({ text: value, layer: typeof layer === 'string' && layer !== '' ? layer : 'custom', source: 'import:' + String(fileName || 'file').slice(0, 40) })
-      }
-      const trimmed = String(raw === undefined || raw === null ? '' : raw).trim()
-      if (trimmed === '') return out
-      if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
-        try {
-          const parsed = JSON.parse(trimmed)
-          if (Array.isArray(parsed)) {
-            for (const item of parsed) push(typeof item === 'string' ? item : (item !== null && typeof item === 'object' && typeof item.text === 'string' ? item.text : ''))
-            if (out.length > 0) return out
-          } else if (parsed !== null && typeof parsed === 'object') {
-            const dicts = parsed.dicts !== null && typeof parsed.dicts === 'object' ? parsed.dicts : parsed
-            for (const layer of ['nouns', 'constraints', 'commands']) {
-              if (Array.isArray(dicts[layer])) {
-                for (const item of dicts[layer]) push(typeof item === 'string' ? item : (item !== null && typeof item === 'object' && typeof item.text === 'string' ? item.text : ''), layer)
-              }
-            }
-            if (Array.isArray(parsed.entries)) {
-              for (const item of parsed.entries) push(typeof item === 'string' ? item : (item !== null && typeof item === 'object' && typeof item.text === 'string' ? item.text : ''))
-            }
-            if (out.length > 0) return out
-          }
-        } catch (error) {
-          void error /* 不是合法 JSON: 退化成逐行模式 */
-        }
-      }
-      for (const line of trimmed.split(/\r?\n/)) {
-        const text = line.trim()
-        if (text === '' || text.startsWith('#') || text.startsWith('//')) continue
-        push(text.split(',')[0])
-      }
-      return out
-    }
-
-    /* 导入词条 -> 补全候选(weight 1 = 与指令层同级, 排在约束/名词之前) */
-    function customCandidates() {
-      if (!Array.isArray(customEntries) || customEntries.length === 0) return []
-      return customEntries.map((entry) => ({ text: entry.text, layer: entry.layer || 'custom', weight: 1 }))
-    }
-
-    function sessionDirectionEntries() {
-      if (dirEntryCacheKey === sessionSendCount && dirEntryCache !== null) return dirEntryCache
-      const dirs = builtinDicts !== null && typeof builtinDicts === 'object' ? builtinDicts.directions : null
-      dirEntryCache = inlineDirectionCandidates(dirs, sessionTokens, sessionSendCount)
-      const direction = dirs !== null && dirs !== undefined ? inlineDetectDirection(dirs, sessionTokens) : null
-      dirInfoCache = direction === null ? null : {
-        name: direction.name,
-        stageHint: direction.nextStage !== null && direction.nextStage !== undefined && Array.isArray(direction.nextStage.suggest)
-          ? direction.nextStage.suggest.join('；')
-          : '',
-      }
-      dirEntryCacheKey = sessionSendCount
-      return dirEntryCache
-    }
-
-    function getIndex() {
-      if (indexDirty) {
-        indexCache = inlineBuildIndex(builtinDicts, learnedStore)
-        indexDirty = false
-      }
-      return indexCache
-    }
-
-    function messageOf(error) {
-      return error instanceof Error ? error.message : String(error)
-    }
+    /* ---- src/client/stores.js ---- */
+    GC.define("stores", function (require) {
+      'use strict'
+      const { LEARNED_CAP, ACCEPTED_CAP, WRITE_THROTTLE_MS, LS_LEARNED, LS_ACCEPTED } = require('constants')
+      const { normalizeText, tokenizeForLearning } = require('engine')
+      const runtime = require('runtime')
+    /* ---- 会话级状态(仅内存, 页面刷新即清): 方向层与预测上下文的来源 ---- */
+    const sessionTexts = []   /* 最近发送的原文, 最多 5 条, 每条截尾 200 字符 */
+    const sessionTokens = new Set()
+    let sessionSendCount = 0
 
     /* ---- 数据飞轮: 接受信号统计(localStorage) ----
        accepted > 0 的候选跨越层级冒泡到前排; 反复展示却从未被接受的条目
@@ -592,7 +891,7 @@ window.__ModuleLoader__.load({
         stat.shown += 1
         stat.last = now
       }
-      indexDirty = true /* shown≥8 沉底与接受冒泡都要重排 */
+      runtime.markIndexDirty() /* shown≥8 沉底与接受冒泡都要重排 */
       saveAcceptedSoon()
     }
 
@@ -608,7 +907,7 @@ window.__ModuleLoader__.load({
         stat.accepted += 1
         stat.last = now
       }
-      indexDirty = true
+      runtime.markIndexDirty()
       saveAcceptedSoon()
     }
 
@@ -666,7 +965,7 @@ window.__ModuleLoader__.load({
 
     function learnFromText(message) {
       if (typeof message !== 'string' || message.trim() === '') return false
-      const tokens = inlineTokenizeForLearning(message)
+      const tokens = tokenizeForLearning(message)
       if (tokens.length === 0) return false
       /* 会话级捕获(仅内存): 方向层与模型预测的上下文来源 */
       sessionSendCount += 1
@@ -684,18 +983,160 @@ window.__ModuleLoader__.load({
         }
       }
       capLearned(learnedStore, LEARNED_CAP)
-      indexDirty = true
+      runtime.markIndexDirty()
       scheduleLearnedWrite()
       return true
     }
 
-    function readEnabled() {
+    /** Force both throttled writes to disk now (called when the overlay unmounts). */
+    function flushStores() {
+      flushLearnedWrite()
+      try { localStorage.setItem(LS_LEARNED, JSON.stringify(learnedStore)) } catch (error) { void error }
+      if (acceptedWriteTimer) { clearTimeout(acceptedWriteTimer); acceptedWriteTimer = 0 }
+      try { localStorage.setItem(LS_ACCEPTED, JSON.stringify(acceptedStore)) } catch (error) { void error }
+    }
+
+      return { learnedStore, acceptedStore, loadAccepted, capAccepted, saveAcceptedSoon, markShown, markAccepted, capLearned, loadLearned, flushLearnedWrite, flushStores, scheduleLearnedWrite, learnFromText, sessionTexts, sessionTokens, sessionSendCount }
+    })
+
+    /* ---- src/client/dictionary.js ---- */
+    GC.define("dictionary", function (require) {
+      'use strict'
+      const { API_BASE, LS_CUSTOM, NS } = require('constants')
+      const { normalizeText, buildIndex, directionCandidates, detectDirection } = require('engine')
+      const { acceptedStore } = require('stores')
+      const { sessionTokens, sessionSendCount, learnedStore } = require('stores')
+      const { messageOf, markIndexDirty, takeIndexDirty, dispatchDictsChanged } = require('runtime')
+    let builtinDicts = { version: 1, nouns: [], constraints: [], commands: [] }
+    let indexCache = null
+
+    let dirEntryCache = null
+    let dirEntryCacheKey = -1
+    let dirInfoCache = null
+
+    /* ---- 外部导入词库(用户自己的提示词文件) ----
+       支持 .txt/.md(每行一条)、.csv(取首列)、.json(字符串数组 / {nouns,constraints,commands} / ghost-pack)。
+       导入后存 localStorage, 作为 weight 1 的候选源(与指令层同级), 立刻参与补全。 */
+
+    let customEntries = loadCustomEntries()
+
+    function loadCustomEntries() {
       try {
-        return localStorage.getItem(LS_ENABLED) !== '0'
+        const raw = localStorage.getItem(LS_CUSTOM)
+        if (!raw) return []
+        const parsed = JSON.parse(raw)
+        if (parsed === null || typeof parsed !== 'object') return []
+        const list = Array.isArray(parsed.entries) ? parsed.entries : []
+        const out = []
+        const seen = new Set()
+        for (const item of list) {
+          if (item === null || typeof item !== 'object') continue
+          const text = typeof item.text === 'string' ? item.text.trim() : ''
+          if (text === '') continue
+          const key = normalizeText(text)
+          if (seen.has(key)) continue
+          seen.add(key)
+          out.push({ text, layer: typeof item.layer === 'string' ? item.layer : 'custom', source: typeof item.source === 'string' ? item.source : 'import' })
+        }
+        return out
       } catch (error) {
         void error
-        return true
+        return []
       }
+    }
+
+    function saveCustomEntries(entries) {
+      customEntries = entries
+      try { localStorage.setItem(LS_CUSTOM, JSON.stringify({ version: 1, entries })) } catch (error) { void error }
+      markIndexDirty()
+    }
+
+    /* 解析导入文件内容 -> 词条数组 */
+    function parseImportText(raw, fileName) {
+      const out = []
+      const seen = new Set()
+      const push = (text, layer) => {
+        if (typeof text !== 'string') return
+        const value = text.trim().replace(/^[-*•]\s*/, '')
+        if (value === '' || value.length > 120) return
+        const key = normalizeText(value)
+        if (seen.has(key)) return
+        seen.add(key)
+        out.push({ text: value, layer: typeof layer === 'string' && layer !== '' ? layer : 'custom', source: 'import:' + String(fileName || 'file').slice(0, 40) })
+      }
+      const trimmed = String(raw === undefined || raw === null ? '' : raw).trim()
+      if (trimmed === '') return out
+      if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+        try {
+          const parsed = JSON.parse(trimmed)
+          if (Array.isArray(parsed)) {
+            for (const item of parsed) push(typeof item === 'string' ? item : (item !== null && typeof item === 'object' && typeof item.text === 'string' ? item.text : ''))
+            if (out.length > 0) return out
+          } else if (parsed !== null && typeof parsed === 'object') {
+            const dicts = parsed.dicts !== null && typeof parsed.dicts === 'object' ? parsed.dicts : parsed
+            for (const layer of ['nouns', 'constraints', 'commands']) {
+              if (Array.isArray(dicts[layer])) {
+                for (const item of dicts[layer]) push(typeof item === 'string' ? item : (item !== null && typeof item === 'object' && typeof item.text === 'string' ? item.text : ''), layer)
+              }
+            }
+            if (Array.isArray(parsed.entries)) {
+              for (const item of parsed.entries) push(typeof item === 'string' ? item : (item !== null && typeof item === 'object' && typeof item.text === 'string' ? item.text : ''))
+            }
+            if (out.length > 0) return out
+          }
+        } catch (error) {
+          void error /* 不是合法 JSON: 退化成逐行模式 */
+        }
+      }
+      for (const line of trimmed.split(/\r?\n/)) {
+        const text = line.trim()
+        if (text === '' || text.startsWith('#') || text.startsWith('//')) continue
+        push(text.split(',')[0])
+      }
+      return out
+    }
+
+    /* 导入词条 -> 补全候选(weight 1 = 与指令层同级, 排在约束/名词之前) */
+    function customCandidates() {
+      if (!Array.isArray(customEntries) || customEntries.length === 0) return []
+      return customEntries.map((entry) => ({ text: entry.text, layer: entry.layer || 'custom', weight: 1 }))
+    }
+
+    function sessionDirectionEntries() {
+      if (dirEntryCacheKey === sessionSendCount && dirEntryCache !== null) return dirEntryCache
+      const dirs = builtinDicts !== null && typeof builtinDicts === 'object' ? builtinDicts.directions : null
+      dirEntryCache = directionCandidates(dirs, sessionTokens, sessionSendCount)
+      const direction = dirs !== null && dirs !== undefined ? detectDirection(dirs, sessionTokens) : null
+      dirInfoCache = direction === null ? null : {
+        name: direction.name,
+        stageHint: direction.nextStage !== null && direction.nextStage !== undefined && Array.isArray(direction.nextStage.suggest)
+          ? direction.nextStage.suggest.join('；')
+          : '',
+      }
+      dirEntryCacheKey = sessionSendCount
+      return dirEntryCache
+    }
+
+    /** The parsed builtin dictionary (live: replaced when the fetch lands). */
+    function getBuiltinDicts() {
+      return builtinDicts
+    }
+
+    /** Imported wordlist entries as a live array. */
+    function getCustomEntries() {
+      return customEntries
+    }
+
+    /** Direction-layer hint for the model prompt (null until a domain is detected). */
+    function getDirectionInfo() {
+      return dirInfoCache
+    }
+
+    function getIndex() {
+      if (takeIndexDirty()) {
+        indexCache = buildIndex(builtinDicts, learnedStore)
+      }
+      return indexCache
     }
 
     /* ---- builtin dictionary fetch (same-origin, best effort) ---- */
@@ -729,7 +1170,7 @@ window.__ModuleLoader__.load({
               if (stat === null || typeof stat !== 'object') continue
               acceptedStore[norm] = { shown: Number(stat.shown) || 0, accepted: Number(stat.accepted) || 0, layer: 'pack', last: 0 }
             }
-            indexDirty = true
+            markIndexDirty()
           }
           window.dispatchEvent(new Event(NS + ':dicts'))
         }).catch((error) => {
@@ -742,6 +1183,772 @@ window.__ModuleLoader__.load({
     }
     fetchDicts()
 
+      return {
+        getBuiltinDicts, getCustomEntries, getDirectionInfo, getIndex, fetchDicts,
+        loadCustomEntries, saveCustomEntries, parseImportText, customCandidates, sessionDirectionEntries,
+      }
+    })
+
+    /* ---- src/client/config.js ---- */
+    GC.define("config", function (require) {
+      'use strict'
+      const {
+        NS, LS_KEYS, LS_MODEL, LS_ROUTE, LS_FALLBACK, LS_LAYERS, LS_ENABLED,
+      } = require('constants')
+      const runtime = require('runtime')
+    const KEY_CHOICES = [
+      { value: 'Tab', label: 'Tab' },
+      { value: 'Ctrl+Space', label: 'Ctrl + 空格' },
+      { value: 'ArrowRight', label: '→ (行尾)' },
+      { value: 'Ctrl+Enter', label: 'Ctrl + Enter' },
+    ]
+    const DISMISS_CHOICES = [
+      { value: 'Escape', label: 'Esc' },
+      { value: 'Shift+Escape', label: 'Shift + Esc' },
+    ]
+
+    function loadKeyConfig() {
+      const fallback = { accept: 'Tab', dismiss: 'Escape' }
+      try {
+        const raw = localStorage.getItem(LS_KEYS)
+        if (!raw) return fallback
+        const parsed = JSON.parse(raw)
+        if (parsed === null || typeof parsed !== 'object') return fallback
+        const out = { accept: fallback.accept, dismiss: fallback.dismiss }
+        if (KEY_CHOICES.some((item) => item.value === parsed.accept)) out.accept = parsed.accept
+        if (DISMISS_CHOICES.some((item) => item.value === parsed.dismiss)) out.dismiss = parsed.dismiss
+        return out
+      } catch (error) {
+        void error
+        return fallback
+      }
+    }
+
+    let keyConfig = loadKeyConfig()
+    /* 宿主快捷键服务(可选): 用于冲突检测; 由 apply() 注入 */
+    let shortcutsRef = null
+
+    function saveKeyConfig(next) {
+      keyConfig = next
+      try { localStorage.setItem(LS_KEYS, JSON.stringify(next)) } catch (error) { void error }
+    }
+
+    /* 每种词条一个开关。默认值按实测接受率决定: 个人词库/约束/模型开,
+       暖色回合建议(0.8%)、方向轨迹(0%)、斜杠指令(0%) 默认关。 */
+    const LAYER_DEFS = [
+      { key: 'learned', label: '个人词库', hint: '你自己说过、被沉淀下来的词' },
+      { key: 'constraints', label: '约束短语', hint: '提示词条款（如“先给方案再动手”）' },
+      { key: 'nouns', label: '名词术语', hint: '串口调试、LVGL 这类专业名词' },
+      { key: 'custom', label: '外部导入', hint: '设置页导入的词库文件' },
+      { key: 'direction', label: '方向轨迹', hint: '技术栈的“下一站”建议' },
+      { key: 'commands', label: '斜杠指令', hint: '/plan、/gcc 这类命令' },
+      { key: 'llm', label: '模型整句预测', hint: '蓝色整句（消耗 token）' },
+      { key: 'suggest', label: '回合建议', hint: '暖色下一步（消耗 token）' },
+    ]
+    const LAYER_DEFAULTS = { learned: true, constraints: true, nouns: true, custom: true, direction: false, commands: false, llm: true, suggest: false }
+
+    /* 设置页选定的 provider/model; 未选则留空走服务端默认路由 */
+    function loadRouteConfig() {
+      try {
+        const raw = localStorage.getItem(LS_ROUTE)
+        if (!raw) return { provider: '', model: '' }
+        const parsed = JSON.parse(raw)
+        if (parsed === null || typeof parsed !== 'object') return { provider: '', model: '' }
+        return {
+          provider: typeof parsed.provider === 'string' ? parsed.provider : '',
+          model: typeof parsed.model === 'string' ? parsed.model : '',
+        }
+      } catch (error) {
+        void error
+        return { provider: '', model: '' }
+      }
+    }
+
+    function saveRouteConfig(next) {
+      try { localStorage.setItem(LS_ROUTE, JSON.stringify(next)) } catch (error) { void error }
+    }
+
+    /* 是否允许"同 provider 内换模型重试"。默认关闭: 用户不点头, 绝不多花一分钱。
+       跨 provider 回退在服务端已被永久禁止, 这里只是同 provider 内的模型替换。 */
+    function readFallbackEnabled() {
+      try { return localStorage.getItem(LS_FALLBACK) === '1' } catch (error) { void error; return false }
+    }
+
+    function writeFallbackEnabled(on) {
+      try { localStorage.setItem(LS_FALLBACK, on ? '1' : '0') } catch (error) { void error }
+    }
+
+    function loadLayerConfig() {
+      const out = Object.assign({}, LAYER_DEFAULTS)
+      try {
+        const raw = localStorage.getItem(LS_LAYERS)
+        if (raw !== null && raw !== '') {
+          const parsed = JSON.parse(raw)
+          if (parsed !== null && typeof parsed === 'object' && Array.isArray(parsed) === false) {
+            for (const def of LAYER_DEFS) {
+              if (typeof parsed[def.key] === 'boolean') out[def.key] = parsed[def.key]
+            }
+          }
+        }
+      } catch (error) {
+        void error
+      }
+      return out
+    }
+
+    let layerConfig = loadLayerConfig()
+
+    function layerOn(key) {
+      return layerConfig[key] !== false
+    }
+
+    function saveLayerConfig(next) {
+      layerConfig = Object.assign({}, LAYER_DEFAULTS, next)
+      try { localStorage.setItem(LS_LAYERS, JSON.stringify(layerConfig)) } catch (error) { void error }
+      window.dispatchEvent(new Event(NS + ':dicts'))
+    }
+
+    function readModelEnabled() {
+      try { return localStorage.getItem(LS_MODEL) !== '0' } catch (error) { void error; return true }
+    }
+
+    function writeModelEnabled(on) {
+      try { localStorage.setItem(LS_MODEL, on ? '1' : '0') } catch (error) { void error }
+    }
+
+    /* 键位字符串 -> 事件匹配 */
+    function keyMatches(ev, spec) {
+      if (typeof spec !== 'string' || typeof ev.key !== 'string') return false
+      const parts = spec.split('+')
+      const key = parts[parts.length - 1]
+      const needCtrl = parts.includes('Ctrl')
+      const needShift = parts.includes('Shift')
+      const needAlt = parts.includes('Alt')
+      if (needCtrl !== (ev.ctrlKey === true)) return false
+      if (needShift !== (ev.shiftKey === true)) return false
+      if (needAlt !== (ev.altKey === true)) return false
+      if (key === 'Space') return ev.key === ' ' || ev.key === 'Spacebar'
+      return ev.key === key
+    }
+
+    /* 宿主的 binding 形状是 { code: 'Tab', modifiers: ['primary'|'shift'|'alt'] },
+       'primary' 在 Windows 上即 Ctrl。把我们的键位字符串翻译成它。 */
+    function specToBinding(spec) {
+      const parts = String(spec).split('+')
+      const key = parts[parts.length - 1]
+      const modifiers = []
+      if (parts.includes('Ctrl')) modifiers.push('primary')
+      if (parts.includes('Shift')) modifiers.push('shift')
+      if (parts.includes('Alt')) modifiers.push('alt')
+      return { code: key === 'Ctrl' ? 'Tab' : key, modifiers }
+    }
+
+    /* 把内部的 inspect 方式收敛成"我用了哪些键"的可读描述 */
+    function describeKeys(shortcuts, spec) {
+      if (shortcuts === null || shortcuts === undefined || typeof shortcuts.describeBinding !== 'function') return null
+      try {
+        const result = shortcuts.describeBinding(specToBinding(spec))
+        if (result === null || typeof result !== 'object') return null
+        return {
+          keys: Array.isArray(result.keys) ? result.keys : [],
+          issue: typeof result.issue === 'string' ? result.issue : null,
+          conflicts: Array.isArray(result.conflicts) ? result.conflicts : [],
+        }
+      } catch (error) {
+        void error
+        return null
+      }
+    }
+
+      function currentKeyConfig() { return keyConfig }
+      function getLayerConfig() { return layerConfig }
+      function getShortcutsRef() { return shortcutsRef }
+      function setShortcutsRef(service) { shortcutsRef = service }
+
+      /** Master switch: localStorage '0' disables the whole overlay. */
+      function readEnabled() {
+        try {
+          return localStorage.getItem(LS_ENABLED) !== '0'
+        } catch (error) {
+          void error
+          return true
+        }
+      }
+
+      return {
+        KEY_CHOICES, DISMISS_CHOICES, LAYER_DEFS, currentKeyConfig, getLayerConfig,
+        getShortcutsRef, setShortcutsRef, saveKeyConfig, layerOn, saveLayerConfig,
+        readEnabled, readModelEnabled, writeModelEnabled, readFallbackEnabled, writeFallbackEnabled,
+        loadRouteConfig, saveRouteConfig, keyMatches, specToBinding, describeKeys,
+      }
+    })
+
+    /* ---- src/client/bridge.js ---- */
+    GC.define("bridge", function (require) {
+      'use strict'
+      const { NS, ACCEPTED_CAP, LEARNED_CAP } = require('constants')
+      const { normalizeText } = require('engine')
+      const runtime = require('runtime')
+      const dictionary = require('dictionary')
+      const stores = require('stores')
+      const { harvestTranscriptFrom } = require('context')
+      const { acceptedStore, learnedStore, capAccepted, capLearned, saveAcceptedSoon, scheduleLearnedWrite } = stores
+      const { diagState, suggestDiag, refs } = runtime
+    /* ---- 个人词包导出/导入 (数据飞轮的个人层/社区层最小通道) ----
+       控制台入口: window.__ghostCompletion.exportPack() 下载 ghost-pack.json;
+       importPack(fileOrJson) 合并 popularity/learned(计数取 max, 去重)。
+       共享完整词库请把 pack 文件放进插件包的 packs/ 目录(服务端自动加载)。 */
+
+    function exportPack() {
+      try {
+        const pack = {
+          schemaVersion: 1,
+          generator: NS,
+          exportedAt: new Date().toISOString(),
+          dicts: dictionary.getBuiltinDicts(),
+          popularity: acceptedStore,
+          learned: learnedStore,
+        }
+        const blob = new Blob([JSON.stringify(pack, null, 2)], { type: 'application/json' })
+        const url = URL.createObjectURL(blob)
+        const link = document.createElement('a')
+        link.href = url
+        link.download = 'ghost-pack.json'
+        document.body.appendChild(link)
+        link.click()
+        link.remove()
+        setTimeout(() => { try { URL.revokeObjectURL(url) } catch (error) { void error } }, 2000)
+        return true
+      } catch (error) {
+        void error
+        return false
+      }
+    }
+
+    async function importPack(source) {
+      try {
+        const text = typeof source === 'string' ? source : (source !== undefined && source !== null && typeof source.text === 'function' ? await source.text() : '')
+        const pack = JSON.parse(text)
+        if (pack === null || typeof pack !== 'object' || Array.isArray(pack)) return false
+        const incomingPop = pack.popularity !== undefined && pack.popularity !== null && typeof pack.popularity === 'object' && !Array.isArray(pack.popularity) ? pack.popularity : {}
+        for (const entry of Object.entries(incomingPop)) {
+          const key = normalizeText(entry[0])
+          if (key === '') continue
+          const incoming = entry[1]
+          if (incoming === null || typeof incoming !== 'object') continue
+          const shown = Number(incoming.shown) || 0
+          const accepted = Number(incoming.accepted) || 0
+          const stat = acceptedStore[key]
+          if (stat === undefined) acceptedStore[key] = { shown, accepted, layer: 'pack', last: 0 }
+          else {
+            stat.shown = Math.max(stat.shown, shown)
+            stat.accepted = Math.max(stat.accepted, accepted)
+          }
+        }
+        const incomingLearned = pack.learned !== undefined && pack.learned !== null && typeof pack.learned === 'object' && !Array.isArray(pack.learned) ? pack.learned : {}
+        for (const entry of Object.entries(incomingLearned)) {
+          const key = entry[0]
+          const incoming = entry[1]
+          if (typeof key !== 'string' || key === '' || incoming === null || typeof incoming !== 'object') continue
+          const count = Number(incoming.count) || 0
+          const last = Number(incoming.last) || 0
+          const stat = learnedStore[key]
+          if (stat === undefined) learnedStore[key] = { count, last }
+          else {
+            stat.count = Math.max(stat.count, count)
+            stat.last = Math.max(stat.last, last)
+          }
+        }
+        capAccepted(acceptedStore, ACCEPTED_CAP)
+        capLearned(learnedStore, LEARNED_CAP)
+        runtime.markIndexDirty()
+        saveAcceptedSoon()
+        scheduleLearnedWrite()
+        window.dispatchEvent(new Event(NS + ':dicts'))
+        return true
+      } catch (error) {
+        void error
+        return false
+      }
+    }
+
+    /* 热更新会让本模块被再次执行: 必须允许重复定义,
+       否则 configurable:false 的第二次 defineProperty 会抛 TypeError,
+       整个 factory 失败、插件不挂载(表现: 什么都不显示, 服务端零请求)。 */
+    const bridgeDescriptor = {
+      configurable: true,
+      get: () => ({
+        exportPack,
+        importPack,
+        version: NS,
+        diag: () => Object.assign({}, diagState, { harvest: harvestTranscriptFrom(typeof document === 'undefined' ? null : document) }),
+        /* 手动触发一次建议(排查用): 会打印请求/返回日志 */
+        suggestNow: () => {
+          if (typeof refs.suggestManual !== 'function') return 'not-mounted'
+          try { refs.suggestManual(); return true } catch (error) { return String(error) }
+        },
+        suggestDiag: () => Object.assign({}, suggestDiag),
+        /* 运行时快照: 复现问题后调用它, 把结果发出来即可定位 */
+        dump: () => (typeof refs.dumpState === 'function' ? refs.dumpState() : 'not-mounted'),
+      }),
+    }
+    try {
+      Object.defineProperty(window, '__ghostCompletion', bridgeDescriptor)
+    } catch (error) {
+      void error
+    }
+
+      return { exportPack, importPack }
+    })
+
+    /* ---- src/client/settings-card.js ---- */
+    GC.define("settings-card", function (require) {
+      'use strict'
+      const React = require('react')
+      const E = React.createElement
+      const { NS, API_BASE, LS_ENABLED, SETTINGS_KEY } = require('constants')
+      const { normalizeText } = require('engine')
+      const runtime = require('runtime')
+      const config = require('config')
+      const dictionary = require('dictionary')
+      const stores = require('stores')
+      const { currentSessionId } = require('context')
+      const {
+        readEnabled, readModelEnabled, writeModelEnabled, readFallbackEnabled, writeFallbackEnabled,
+        layerOn, saveLayerConfig, describeKeys, loadRouteConfig, saveRouteConfig,
+        LAYER_DEFS, KEY_CHOICES, DISMISS_CHOICES, saveKeyConfig,
+      } = config
+      const { saveCustomEntries, parseImportText } = dictionary
+    function GhostSettingsCard(props) {
+      const React2 = React
+      const [tick, setTick] = React2.useState(0)
+      const [query, setQuery] = React2.useState('')
+      const [layer, setLayer] = React2.useState('all')
+      const [routeSel, setRouteSel] = React2.useState(loadRouteConfig())
+      const [catalog, setCatalog] = React2.useState({ providers: [], models: {} })
+      const [testState, setTestState] = React2.useState('')
+      const [metrics, setMetrics] = React2.useState({ events: [], totals: null })
+      const fileRef = React2.useRef(null)
+      const [, force] = React2.useState(0)
+
+      React2.useEffect(() => {
+        const bump = () => setTick((value) => value + 1)
+        window.addEventListener(NS + ':dicts', bump)
+        window.addEventListener('storage', bump)
+        const timer = setInterval(bump, 2000)
+        return () => {
+          window.removeEventListener(NS + ':dicts', bump)
+          window.removeEventListener('storage', bump)
+          clearInterval(timer)
+        }
+      }, [])
+
+      /* 拉取宿主可用的 provider/model 目录(设置页的模型选择用) */
+      React2.useEffect(() => {
+        let alive = true
+        fetch(API_BASE + '/providers').then((resp) => resp.json()).then((body) => {
+          if (alive !== true) return
+          if (body === null || typeof body !== 'object' || body.ok !== true) return
+          const data = body.data !== null && typeof body.data === 'object' ? body.data : {}
+          setCatalog({
+            providers: Array.isArray(data.providers) ? data.providers : [],
+            models: data.models !== null && typeof data.models === 'object' ? data.models : {},
+          })
+        }).catch((error) => { void error })
+        return () => { alive = false }
+      }, [])
+
+      /* 流量监控: 设置页打开期间每 2 秒拉一次(很轻, 一个 GET) */
+      React2.useEffect(() => {
+        let alive = true
+        const pull = () => {
+          fetch(API_BASE + '/metrics').then((resp) => resp.json()).then((body) => {
+            if (alive !== true) return
+            if (body === null || typeof body !== 'object' || body.ok !== true) return
+            const data = body.data !== null && typeof body.data === 'object' ? body.data : {}
+            setMetrics({
+              events: Array.isArray(data.events) ? data.events : [],
+              totals: data.totals !== null && typeof data.totals === 'object' ? data.totals : null,
+            })
+          }).catch((error) => { void error })
+        }
+        pull()
+        const timer = setInterval(pull, 2000)
+        return () => { alive = false; clearInterval(timer) }
+      }, [])
+
+      const rowStyle = { display: 'flex', alignItems: 'center', gap: '10px', padding: '6px 0', borderBottom: '1px solid var(--dsw-alias-border-subtle, rgba(128,128,128,.18))' }
+      const muted = { color: 'var(--dsw-alias-fg-muted, #8a8a8a)', fontSize: '12px' }
+      const badge = { display: 'inline-block', padding: '1px 6px', borderRadius: '4px', fontSize: '11px', background: 'var(--dsw-alias-bg-raised, rgba(128,128,128,.14))' }
+      const sectionTitle = { margin: '14px 0 6px', fontWeight: 600, fontSize: '13px' }
+      const selectStyle = { padding: '2px 6px', borderRadius: '4px', background: 'var(--dsw-alias-bg-raised, rgba(128,128,128,.12))', color: 'inherit', border: '1px solid var(--dsw-alias-border-subtle, rgba(128,128,128,.3))' }
+
+      const enabled = readEnabled()
+      const modelOn = readModelEnabled()
+      const shortcuts = config.getShortcutsRef()
+      const acceptInfo = describeKeys(shortcuts, config.currentKeyConfig().accept)
+      const dismissInfo = describeKeys(shortcuts, config.currentKeyConfig().dismiss)
+
+      const dicts = dictionary.getBuiltinDicts()
+      const nouns = Array.isArray(dicts.nouns) ? dicts.nouns : []
+      const constraints = Array.isArray(dicts.constraints) ? dicts.constraints : []
+      const commands = Array.isArray(dicts.commands) ? dicts.commands : []
+      const domains = dicts.directions !== undefined && dicts.directions !== null && Array.isArray(dicts.directions.domains) ? dicts.directions.domains : []
+      const learnedKeys = Object.keys(stores.learnedStore)
+      const acceptedKeys = Object.keys(stores.acceptedStore)
+      /* 每层实测数据: 展示 / 接受 / 接受率(用于开关旁的决策依据) */
+      const layerStats = {}
+      for (const stat of Object.values(stores.acceptedStore)) {
+        if (stat === null || typeof stat !== 'object') continue
+        const key = typeof stat.layer === 'string' ? stat.layer : 'unknown'
+        const row = layerStats[key] || (layerStats[key] = { shown: 0, accepted: 0 })
+        row.shown += Number(stat.shown) || 0
+        row.accepted += Number(stat.accepted) || 0
+      }
+
+      const textOf = (entry) => (typeof entry === 'string' ? entry : (entry !== null && typeof entry === 'object' && typeof entry.text === 'string' ? entry.text : ''))
+      const rows = []
+      const pushRows = (list, source) => {
+        for (const entry of list) {
+          const text = textOf(entry)
+          if (text === '') continue
+          rows.push({ text, source })
+        }
+      }
+      pushRows(nouns, '内置·名词')
+      pushRows(constraints, '内置·约束')
+      pushRows(commands, '内置·指令')
+      for (const entry of dictionary.getCustomEntries()) rows.push({ text: entry.text, source: '外部导入' })
+      for (const key of learnedKeys) rows.push({ text: key, source: '个人学习' })
+      const statsOf = (text) => stores.acceptedStore[normalizeText(text)] || null
+      const filter = layer === 'all' ? null : layer
+      const q = query.trim().toLowerCase()
+      const filtered = rows.filter((row) => {
+        if (filter !== null && row.source.indexOf(filter) === -1) return false
+        if (q === '') return true
+        return row.text.toLowerCase().indexOf(q) !== -1
+      }).slice(0, 300)
+
+      return E('div', { 'data-ghost-settings': '', style: { display: 'flex', flexDirection: 'column', gap: '4px' } },
+        E('div', { style: sectionTitle }, '快捷键'),
+        E('div', { style: rowStyle },
+          E('span', { style: { minWidth: '96px' } }, '接受补全'),
+          E('select', {
+            style: selectStyle,
+            value: config.currentKeyConfig().accept,
+            onChange: (ev) => { saveKeyConfig(Object.assign({}, config.currentKeyConfig(), { accept: ev.target.value })); force((n) => n + 1) },
+          }, KEY_CHOICES.map((choice) => E('option', { key: choice.value, value: choice.value }, choice.label))),
+          acceptInfo === null
+            ? E('span', { style: muted }, '宿主快捷键服务不可用, 无法检测冲突')
+            : (acceptInfo.conflicts.length > 0
+              ? E('span', { style: { ...muted, color: 'var(--dsw-alias-fg-warning, #d9822b)' } }, '被占用: ' + acceptInfo.conflicts.join(', '))
+              : E('span', { style: muted }, '未发现冲突')),
+        ),
+        E('div', { style: rowStyle },
+          E('span', { style: { minWidth: '96px' } }, '取消/换候选'),
+          E('select', {
+            style: selectStyle,
+            value: config.currentKeyConfig().dismiss,
+            onChange: (ev) => { saveKeyConfig(Object.assign({}, config.currentKeyConfig(), { dismiss: ev.target.value })); force((n) => n + 1) },
+          }, DISMISS_CHOICES.map((choice) => E('option', { key: choice.value, value: choice.value }, choice.label))),
+          dismissInfo === null
+            ? E('span', { style: muted }, '—')
+            : (dismissInfo.conflicts.length > 0
+              ? E('span', { style: { ...muted, color: 'var(--dsw-alias-fg-warning, #d9822b)' } }, '被占用: ' + dismissInfo.conflicts.join(', '))
+              : E('span', { style: muted }, '未发现冲突')),
+        ),
+        E('div', { style: { ...muted, marginTop: '4px' } }, '说明: 输入框内的 Tab / Esc 由插件接管; 若与宿主命令冲突会在此提示, 换一个键即可。'),
+
+        E('div', { style: sectionTitle }, '模型'),
+        E('div', { style: rowStyle },
+          E('span', { style: { minWidth: '96px' } }, '预测模型'),
+          E('select', {
+            style: selectStyle,
+            value: routeSel.provider,
+            onChange: (ev) => {
+              const provider = ev.target.value
+              const next = { provider, model: '' }
+              saveRouteConfig(next)
+              setRouteSel(next)
+            },
+          },
+            E('option', { value: '' }, '自动(默认路由)'),
+            catalog.providers.map((provider) => E('option', { key: provider, value: provider }, provider)),
+          ),
+          E('select', {
+            style: selectStyle,
+            value: routeSel.model,
+            disabled: routeSel.provider === '',
+            onChange: (ev) => {
+              const next = { provider: routeSel.provider, model: ev.target.value }
+              saveRouteConfig(next)
+              setRouteSel(next)
+            },
+          },
+            E('option', { value: '' }, routeSel.provider === '' ? '—' : '自动'),
+            (catalog.models[routeSel.provider] || []).map((model) => E('option', { key: model, value: model }, model)),
+          ),
+          E('button', {
+            type: 'button',
+            style: { ...selectStyle, cursor: 'pointer' },
+            onClick: () => {
+              if (routeSel.provider === '' || routeSel.model === '') { setTestState('请先选 provider 与模型'); return }
+              setTestState('测试中…')
+              fetch(API_BASE + '/probe', {
+                method: 'POST',
+                headers: { 'content-type': 'application/json' },
+                body: JSON.stringify({ variant: 'prepare-session', prompt: '用一句中文打个招呼', route: routeSel, sessionId: currentSessionId() }),
+              }).then((resp) => resp.json()).then((body) => {
+                const first = body !== null && typeof body === 'object' && body.data !== null && typeof body.data === 'object' && Array.isArray(body.data.results) ? body.data.results[0] : null
+                if (first === null) { setTestState('测试失败: 无结果'); return }
+                if (typeof first.error === 'string' && first.error !== '') { setTestState('失败: ' + first.error.slice(0, 80)); return }
+                const text = typeof first.text === 'string' && first.text !== '' ? first.text : '(空响应)'
+                setTestState('OK: ' + text.slice(0, 60))
+              }).catch((error) => { setTestState('失败: ' + (error && error.message ? error.message : String(error))) })
+            },
+          }, '测试'),
+        ),
+        E('div', { style: { ...muted, marginTop: '2px' } }, routeSel.provider === '' ? '当前: 自动(优先 opencode-go 套餐, 默认 deepseek-v4.1-flash; 不可用会自动回落)' : ('当前: ' + routeSel.provider + ' / ' + (routeSel.model === '' ? '自动' : routeSel.model))),
+        E('div', { style: { ...muted, minHeight: '16px' } }, testState),
+
+        E('div', { style: sectionTitle }, '词条类型（每种一个开关）'),
+        LAYER_DEFS.map((def) => {
+          const stat = layerStats[def.key]
+          const rate = stat !== undefined && stat.shown > 0 ? Math.round((stat.accepted / stat.shown) * 100) : null
+          return E('div', { key: def.key, style: rowStyle },
+            E('label', { style: { display: 'flex', gap: '8px', alignItems: 'center', minWidth: '200px' } },
+              E('input', {
+                type: 'checkbox',
+                checked: layerOn(def.key),
+                onChange: (ev) => {
+                  const next = Object.assign({}, config.getLayerConfig())
+                  next[def.key] = ev.target.checked
+                  saveLayerConfig(next)
+                  force((n) => n + 1)
+                },
+              }),
+              def.label,
+            ),
+            E('span', { style: { ...muted, flex: 1 } }, def.hint),
+            E('span', { style: { ...muted, minWidth: '150px', textAlign: 'right' } },
+              stat === undefined || stat.shown === 0
+                ? '暂无数据'
+                : ('展示 ' + stat.shown + ' / 接受 ' + stat.accepted + (rate === null ? '' : ' · ' + rate + '%')),
+            ),
+          )
+        }),
+        E('div', { style: { ...muted, marginTop: '4px', lineHeight: '1.6' } },
+          '默认值按实测接受率设定：个人词库(36%)、约束短语(27%)、模型整句(19%) 开启；',
+          E('br'),
+          '回合建议(0.8%)、方向轨迹(0%)、斜杠指令(0%) 默认关闭——它们的模型调用很贵，但几乎没人接受。',
+        ),
+
+        E('div', { style: sectionTitle }, '显示优先级'),
+        E('div', { style: { ...muted, lineHeight: '1.8' } },
+          '1. 宿主菜单 / 弹窗（斜杠菜单、命令弹窗、审批框）—— 最高，虚影自动让位',
+          E('br'),
+          '2. 输入法组合态 —— 虚影隐藏，Tab 不被拦截',
+          E('br'),
+          '3. 输入框为空 → 回合建议（暖色）；输入框有内容 → 只有模型预测（蓝色）',
+          E('br'),
+          '   词库命中的候选不再单独显示，而是作为「参考约束」喂给模型，由模型统一输出',
+          E('br'),
+          '4. Placeholder —— 虚影出现时自动隐藏，虚影消失后恢复',
+        ),
+
+        /* 回退开关: 默认关闭。跨 provider 回退在服务端永久禁止。 */
+        E('div', { style: rowStyle },
+          E('label', { style: { display: 'flex', gap: '8px', alignItems: 'center' } },
+            E('input', {
+              type: 'checkbox',
+              checked: readFallbackEnabled(),
+              onChange: (ev) => { writeFallbackEnabled(ev.target.checked); force((n) => n + 1) },
+            }),
+            '允许失败时自动换用同一 provider 内的其它模型',
+          ),
+        ),
+        E('div', { style: { ...muted, marginTop: '2px', lineHeight: '1.6' } },
+          '默认关闭：只调用你选定的那一个模型，失败就不显示预测，绝不会动别的官方通道。',
+          E('br'),
+          '跨 provider 回退已永久禁止（不会自动切到原厂账号/API 计费）。',
+        ),
+
+        E('div', { style: sectionTitle }, '开关'),
+        E('div', { style: rowStyle },
+          E('label', { style: { display: 'flex', gap: '8px', alignItems: 'center' } },
+            E('input', {
+              type: 'checkbox',
+              checked: enabled,
+              onChange: (ev) => { try { localStorage.setItem(LS_ENABLED, ev.target.checked ? '1' : '0') } catch (error) { void error } window.dispatchEvent(new Event(NS + ':dicts')); force((n) => n + 1) },
+            }),
+            '启用幽灵补全',
+          ),
+        ),
+        E('div', { style: rowStyle },
+          E('label', { style: { display: 'flex', gap: '8px', alignItems: 'center' } },
+            E('input', {
+              type: 'checkbox',
+              checked: modelOn,
+              onChange: (ev) => { writeModelEnabled(ev.target.checked); force((n) => n + 1) },
+            }),
+            '启用模型预测(整句)',
+          ),
+        ),
+
+        E('div', { style: sectionTitle }, '流量监控'),
+        E('div', { style: { ...muted, display: 'flex', gap: '8px', flexWrap: 'wrap' } },
+          E('span', { style: badge }, '请求 ' + (metrics.totals === null ? 0 : (metrics.totals.count || 0))),
+          E('span', { style: badge }, '输入 ' + (metrics.totals === null ? 0 : (metrics.totals.inputTokens || 0)) + ' tok'),
+          E('span', { style: badge }, '输出 ' + (metrics.totals === null ? 0 : (metrics.totals.outputTokens || 0)) + ' tok'),
+          E('span', { style: badge }, '平均 ' + (metrics.totals === null ? 0 : (metrics.totals.avgMs || 0)) + ' ms'),
+        ),
+        E('div', { style: { maxHeight: '190px', overflowY: 'auto', marginTop: '6px', fontSize: '12px' } },
+          metrics.events.length === 0
+            ? E('div', { style: muted }, '还没有请求记录 —— 在输入框里打几个字、或等一轮对话，就会出现在这里')
+            : metrics.events.slice().reverse().slice(0, 14).map((event, index) => E('div', {
+              key: String(event.seq === undefined ? index : event.seq),
+              style: { display: 'flex', gap: '8px', alignItems: 'center', padding: '2px 0' },
+            },
+              E('span', { style: { ...badge, minWidth: '46px', textAlign: 'center' } }, event.kind === 'suggest' ? '建议' : '预测'),
+              E('span', { style: { flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } },
+                String(event.provider || '') + '/' + String(event.model || '')),
+              E('span', { style: { width: '62px', textAlign: 'right' } }, String(event.ms || 0) + ' ms'),
+              E('span', { style: { width: '92px', textAlign: 'right' } },
+                String(event.inputTokens || 0) + ' / ' + String(event.outputTokens || 0) + ' tok'),
+              E('span', {
+                style: { width: '18px', textAlign: 'center', color: event.ok === true ? 'inherit' : 'var(--dsw-alias-fg-warning, #d9822b)' },
+              }, event.ok === true ? '✓' : '✗'),
+            )),
+        ),
+        E('div', { style: { ...muted, marginTop: '2px' } },
+          '只统计本插件发起的模型调用（预测 / 回合建议），保留最近 50 条；输入/输出为 token 数，耗时为服务端到完成的时间。'),
+        '',
+        E('div', { style: sectionTitle }, '词库概览'),
+        E('div', { style: { display: 'flex', flexWrap: 'wrap', gap: '8px', ...muted } },
+          E('span', { style: badge }, '名词 ' + nouns.length),
+          E('span', { style: badge }, '约束 ' + constraints.length),
+          E('span', { style: badge }, '指令 ' + commands.length),
+          E('span', { style: badge }, '方向轨迹 ' + domains.length + ' 个领域'),
+          E('span', { style: badge }, '个人学习 ' + learnedKeys.length),
+          E('span', { style: badge }, '接受统计 ' + acceptedKeys.length),
+          E('span', { style: badge }, '外部导入 ' + dictionary.getCustomEntries().length),
+        ),
+        E('div', { style: { ...muted, marginTop: '6px' } },
+          '来源: 内置词库(assets/builtin-dicts.json) · 个人学习(你发送过的消息自动沉淀) · 社区包(package/packs/*.json) · 方向层(内置轨迹的下一站建议)',
+        ),
+
+        E('div', { style: sectionTitle }, '外部词库'),
+        E('div', { style: { display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' } },
+          E('input', {
+            type: 'file',
+            accept: '.json,.txt,.md,.csv,application/json,text/plain',
+            ref: fileRef,
+            style: { display: 'none' },
+            onChange: (ev) => {
+              const input = ev.target
+              const file = input.files && input.files[0]
+              if (!file) return
+              file.text().then((raw) => {
+                const parsed = parseImportText(raw, file.name)
+                if (parsed.length === 0) { setTestState('导入失败: 文件里没有可用词条'); return }
+                const merged = dictionary.getCustomEntries().slice()
+                const seen = new Set(merged.map((entry) => normalizeText(entry.text)))
+                for (const item of parsed) {
+                  const key = normalizeText(item.text)
+                  if (seen.has(key)) continue
+                  seen.add(key)
+                  merged.push(item)
+                }
+                saveCustomEntries(merged.slice(0, 2000))
+                window.dispatchEvent(new Event(NS + ':dicts'))
+                setTestState('已导入 ' + parsed.length + ' 条, 当前外部词库共 ' + merged.length + ' 条')
+                input.value = ''
+              }).catch((error) => {
+                setTestState('读取文件失败: ' + (error && error.message ? error.message : String(error)))
+                input.value = ''
+              })
+            },
+          }),
+          E('button', {
+            type: 'button',
+            style: { ...selectStyle, cursor: 'pointer' },
+            onClick: () => { if (fileRef.current) fileRef.current.click() },
+          }, '导入词库文件'),
+          E('button', {
+            type: 'button',
+            style: { ...selectStyle, cursor: 'pointer' },
+            onClick: () => {
+              saveCustomEntries([])
+              window.dispatchEvent(new Event(NS + ':dicts'))
+              setTestState('已清空外部词库')
+            },
+          }, '清空'),
+          E('span', { style: muted }, '当前 ' + dictionary.getCustomEntries().length + ' 条'),
+        ),
+        E('div', { style: { ...muted, marginTop: '4px' } }, '支持 .txt / .md（每行一条，可用 # 注释）、.csv（取第一列）、.json（字符串数组 / {nouns,constraints,commands} / ghost-pack）。导入的词条与内置词库同级参与补全，可用上方搜索框查看与来源筛选。'),
+
+        E('div', { style: sectionTitle }, '词库与预测词来源'),
+        E('div', { style: { display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' } },
+          E('input', {
+            placeholder: '搜索词条…',
+            value: query,
+            onChange: (ev) => setQuery(ev.target.value),
+            style: { ...selectStyle, minWidth: '200px', padding: '4px 8px' },
+          }),
+          E('select', { style: selectStyle, value: layer, onChange: (ev) => setLayer(ev.target.value) },
+            E('option', { value: 'all' }, '全部来源'),
+            E('option', { value: '内置·名词' }, '内置·名词'),
+            E('option', { value: '内置·约束' }, '内置·约束'),
+            E('option', { value: '内置·指令' }, '内置·指令'),
+            E('option', { value: '个人学习' }, '个人学习'),
+            E('option', { value: '外部导入' }, '外部导入'),
+          ),
+          E('span', { style: muted }, '匹配 ' + filtered.length + ' 条'),
+        ),
+        E('div', { style: { maxHeight: '260px', overflowY: 'auto', marginTop: '6px' } },
+          filtered.length === 0
+            ? E('div', { style: muted }, '没有匹配的词条')
+            : filtered.map((row, index) => {
+              const stat = statsOf(row.text)
+              return E('div', { key: row.text + ':' + index, style: { display: 'flex', gap: '8px', alignItems: 'center', padding: '3px 0', fontSize: '12px' } },
+                E('span', { style: { ...badge, minWidth: '74px', textAlign: 'center' } }, row.source),
+                E('span', { style: { flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, row.text),
+                stat === null
+                  ? E('span', { style: muted }, '—')
+                  : E('span', { style: muted }, '见' + stat.shown + ' / 收' + stat.accepted),
+              )
+            }),
+        ),
+      )
+    }
+
+      return { GhostSettingsCard }
+    })
+
+    /* ---- src/client/overlay.js ---- */
+    GC.define("overlay", function (require) {
+      'use strict'
+      const React = require('react')
+      const E = React.createElement
+      const { useRef, useEffect } = React
+      const {
+        NS, API_BASE, RECALC_DEBOUNCE_MS, RESCAN_THROTTLE_MS, GHOST_MAX_CHARS, PREDICT_IDLE_MS,
+        PREDICT_MIN_PREFIX, PREDICT_CACHE_MAX, GHOST_COLOR_LOCAL, GHOST_COLOR_LLM, GHOST_COLOR_SUGGEST,
+      } = require('constants')
+      const engine = require('engine')
+      const { complete, locateToken, applyQuality } = engine
+      const tm = require('text-model')
+      const { buildTextModel, caretCharOffset, rangeAtOffset, modelTextSlice, collectTextNodes } = tm
+      const stores = require('stores')
+      const { learnedStore, acceptedStore, markShown, markAccepted, learnFromText, sessionTexts, sessionSendCount, flushStores } = stores
+      const dictionary = require('dictionary')
+      const { getIndex, customCandidates, sessionDirectionEntries, getDirectionInfo } = dictionary
+      const config = require('config')
+      const { readEnabled, readModelEnabled, readFallbackEnabled, layerOn, keyMatches, currentKeyConfig } = config
+      const context = require('context')
+      const { harvestTranscriptFrom, routeForRequest, currentSessionId, conversationRunning } = context
+      const runtime = require('runtime')
+      const { messageOf, diagState, suggestDiag, refs, markIndexDirty } = runtime
     /* ======================================================================
        GhostLayer — the overlay seat. Renders a display:none holder (the real
        ghost is a position:fixed span parked at the caret rect) and does all
@@ -801,7 +2008,7 @@ window.__ModuleLoader__.load({
       let resizeObserver = null
 
       const onWindowDicts = () => {
-        indexDirty = true
+        markIndexDirty()
         scheduleRecalc()
       }
 
@@ -1446,7 +2653,7 @@ window.__ModuleLoader__.load({
                 transcript,
                 recent: sessionTexts.slice(-3),
                 fresh: sessionSendCount <= 0,
-                direction: dirInfoCache,
+                direction: getDirectionInfo(),
               },
             }),
             signal: controller.signal,
@@ -1601,7 +2808,7 @@ window.__ModuleLoader__.load({
         const before = modelTextSlice(model, 0, at)
         /* 方向层候选排最前 + 飞轮质量重排: 与词库重复的条目由 complete 去重
            时保留方向层的 weight 1, 接受过 personal stats 的条目跨层冒泡 */
-        const cands = inlineComplete(customCandidates().concat(sessionDirectionEntries()).concat(inlineApplyQuality(getIndex(), acceptedStore)), before, before.length)
+        const cands = complete(customCandidates().concat(sessionDirectionEntries()).concat(applyQuality(getIndex(), acceptedStore)), before, before.length)
           .filter((cand) => layerOn(cand.layer) !== false)
         lastCands = cands
         if (cands.length === 0) {
@@ -1649,7 +2856,7 @@ window.__ModuleLoader__.load({
         /* 词库命中先即时显示(与模型层同一档颜色: 用户看到的就是"预测"),
            随后模型带着这些候选作为约束给出整句并接管虚影 */
         positionGhost(rect, cands[0].insert, 'llm')
-        const shownToken = inlineLocateToken(before, before.length)
+        const shownToken = locateToken(before, before.length)
         const tokenText = shownToken === null ? '' : before.slice(shownToken.start)
         if (shownToken !== null) markShown(tokenText + cands[0].insert, cands[0].layer)
         lastHints = cands.slice(0, 3).map((entry) => tokenText + entry.insert)
@@ -1752,8 +2959,8 @@ window.__ModuleLoader__.load({
         cancelPredict()
         llmCand = null
         clearTurnSuggestions()
-        suggestManualRef = null
-        dumpStateRef = null
+        refs.suggestManual = null
+        refs.dumpState = null
         if (ghostEl !== null && ghostEl.parentNode !== null) ghostEl.parentNode.removeChild(ghostEl)
         ghostEl = null
         round = null
@@ -1968,7 +3175,7 @@ window.__ModuleLoader__.load({
         /* Enter / Shift+Enter 都可能是换行(不同版本绑定不同): 一律打标记。
            若它是"发送", 文本会被清空, 重锚定同样安全。 */
         if (ev.key === 'Enter') newlinePending = true
-        if (keyMatches(ev, keyConfig.dismiss)) {
+        if (keyMatches(ev, currentKeyConfig().dismiss)) {
           recalcSoon()
           if (ghostEl !== null && ghostEl.style.display !== 'none') {
             /* 回合建议有多条: Esc = 换下一条 */
@@ -1983,7 +3190,7 @@ window.__ModuleLoader__.load({
           }
           return
         }
-        if (keyMatches(ev, keyConfig.accept)) {
+        if (keyMatches(ev, currentKeyConfig().accept)) {
           recalcNow() /* 同步刷新候选状态 */
           const model = buildTextModel(ed)
           /* 决策顺序 = 屏幕上正在显示什么。之前先判"轮次存续", 导致接受后
@@ -2211,11 +3418,11 @@ window.__ModuleLoader__.load({
           void error
         }
       }
-      suggestManualRef = () => {
+      refs.suggestManual = () => {
         lastSuggestKey = ''
         fireSuggest()
       }
-      dumpStateRef = dumpState
+      refs.dumpState = dumpState
 
 
       /* ---- wiring ---- */
@@ -2283,10 +3490,7 @@ window.__ModuleLoader__.load({
         if (suggestTimer) { clearTimeout(suggestTimer); suggestTimer = 0 }
         if (suggestWatch) { clearInterval(suggestWatch); suggestWatch = 0 }
         /* pending 节流写入立刻落地, 学习与飞轮数据不丢 */
-        flushLearnedWrite()
-        try { localStorage.setItem(LS_LEARNED, JSON.stringify(learnedStore)) } catch (e) { void e }
-        if (acceptedWriteTimer) { clearTimeout(acceptedWriteTimer); acceptedWriteTimer = 0 }
-        try { localStorage.setItem(LS_ACCEPTED, JSON.stringify(acceptedStore)) } catch (e) { void e }
+        flushStores()
       }
 
       arm()
@@ -2296,11 +3500,21 @@ window.__ModuleLoader__.load({
       }
     }
 
-    /* ======================================================================
-       Mount: one overlay seat through ui-slots (same inject pattern as
-       dsh-ide-git's conversation.input.left pill).
-       ====================================================================== */
+      return { GhostLayer }
+    })
 
+    /* ---- src/client/entry.js ---- */
+    GC.define("entry", function (require) {
+      'use strict'
+      const { NS, SETTINGS_KEY } = require('constants')
+      const { GhostLayer } = require('overlay')
+      const { GhostSettingsCard } = require('settings-card')
+      const { messageOf } = require('runtime')
+      const { setShortcutsRef } = require('config')
+      require('bridge')
+
+      const name = NS
+      const inject = []
     function apply(ctx) {
       /* 宿主快捷键服务: 只读, 用于设置页里的冲突检测 */
       try {
@@ -2310,7 +3524,7 @@ window.__ModuleLoader__.load({
           if ((service === null || service === undefined) && typeof shortcutCtx.get === 'function') {
             try { service = shortcutCtx.get('shortcuts') } catch (error) { void error }
           }
-          if (service !== null && service !== undefined && typeof service.describeBinding === 'function') shortcutsRef = service
+          if (service !== null && service !== undefined && typeof service.describeBinding === 'function') setShortcutsRef(service)
         })
       } catch (error) {
         void error
@@ -2345,688 +3559,9 @@ window.__ModuleLoader__.load({
       })
     }
 
-    /* ---- 个人词包导出/导入 (数据飞轮的个人层/社区层最小通道) ----
-       控制台入口: window.__ghostCompletion.exportPack() 下载 ghost-pack.json;
-       importPack(fileOrJson) 合并 popularity/learned(计数取 max, 去重)。
-       共享完整词库请把 pack 文件放进插件包的 packs/ 目录(服务端自动加载)。 */
+      return { name, inject, apply }
+    })
 
-    function exportPack() {
-      try {
-        const pack = {
-          schemaVersion: 1,
-          generator: NS,
-          exportedAt: new Date().toISOString(),
-          dicts: builtinDicts,
-          popularity: acceptedStore,
-          learned: learnedStore,
-        }
-        const blob = new Blob([JSON.stringify(pack, null, 2)], { type: 'application/json' })
-        const url = URL.createObjectURL(blob)
-        const link = document.createElement('a')
-        link.href = url
-        link.download = 'ghost-pack.json'
-        document.body.appendChild(link)
-        link.click()
-        link.remove()
-        setTimeout(() => { try { URL.revokeObjectURL(url) } catch (error) { void error } }, 2000)
-        return true
-      } catch (error) {
-        void error
-        return false
-      }
-    }
-
-    async function importPack(source) {
-      try {
-        const text = typeof source === 'string' ? source : (source !== undefined && source !== null && typeof source.text === 'function' ? await source.text() : '')
-        const pack = JSON.parse(text)
-        if (pack === null || typeof pack !== 'object' || Array.isArray(pack)) return false
-        const incomingPop = pack.popularity !== undefined && pack.popularity !== null && typeof pack.popularity === 'object' && !Array.isArray(pack.popularity) ? pack.popularity : {}
-        for (const entry of Object.entries(incomingPop)) {
-          const key = normalizeText(entry[0])
-          if (key === '') continue
-          const incoming = entry[1]
-          if (incoming === null || typeof incoming !== 'object') continue
-          const shown = Number(incoming.shown) || 0
-          const accepted = Number(incoming.accepted) || 0
-          const stat = acceptedStore[key]
-          if (stat === undefined) acceptedStore[key] = { shown, accepted, layer: 'pack', last: 0 }
-          else {
-            stat.shown = Math.max(stat.shown, shown)
-            stat.accepted = Math.max(stat.accepted, accepted)
-          }
-        }
-        const incomingLearned = pack.learned !== undefined && pack.learned !== null && typeof pack.learned === 'object' && !Array.isArray(pack.learned) ? pack.learned : {}
-        for (const entry of Object.entries(incomingLearned)) {
-          const key = entry[0]
-          const incoming = entry[1]
-          if (typeof key !== 'string' || key === '' || incoming === null || typeof incoming !== 'object') continue
-          const count = Number(incoming.count) || 0
-          const last = Number(incoming.last) || 0
-          const stat = learnedStore[key]
-          if (stat === undefined) learnedStore[key] = { count, last }
-          else {
-            stat.count = Math.max(stat.count, count)
-            stat.last = Math.max(stat.last, last)
-          }
-        }
-        capAccepted(acceptedStore, ACCEPTED_CAP)
-        capLearned(learnedStore, LEARNED_CAP)
-        indexDirty = true
-        saveAcceptedSoon()
-        scheduleLearnedWrite()
-        window.dispatchEvent(new Event(NS + ':dicts'))
-        return true
-      } catch (error) {
-        void error
-        return false
-      }
-    }
-
-    /* 热更新会让本模块被再次执行: 必须允许重复定义,
-       否则 configurable:false 的第二次 defineProperty 会抛 TypeError,
-       整个 factory 失败、插件不挂载(表现: 什么都不显示, 服务端零请求)。 */
-    const bridgeDescriptor = {
-      configurable: true,
-      get: () => ({
-        exportPack,
-        importPack,
-        version: NS,
-        diag: () => Object.assign({}, diagState, { harvest: harvestTranscriptFrom(typeof document === 'undefined' ? null : document) }),
-        /* 手动触发一次建议(排查用): 会打印请求/返回日志 */
-        suggestNow: () => {
-          if (typeof suggestManualRef !== 'function') return 'not-mounted'
-          try { suggestManualRef(); return true } catch (error) { return String(error) }
-        },
-        suggestDiag: () => Object.assign({}, suggestDiag),
-        /* 运行时快照: 复现问题后调用它, 把结果发出来即可定位 */
-        dump: () => (typeof dumpStateRef === 'function' ? dumpStateRef() : 'not-mounted'),
-      }),
-    }
-    try {
-      Object.defineProperty(window, '__ghostCompletion', bridgeDescriptor)
-    } catch (error) {
-      void error
-    }
-
-    /* ======================================================================
-       设置卡片 (plugins.bundle.config 插槽): 快捷键绑定 / 冲突检测 / 词库与来源
-       ====================================================================== */
-
-    const LS_KEYS = NS + '.keys.v1'
-    const LS_MODEL = NS + '.model.v1'
-
-    const KEY_CHOICES = [
-      { value: 'Tab', label: 'Tab' },
-      { value: 'Ctrl+Space', label: 'Ctrl + 空格' },
-      { value: 'ArrowRight', label: '→ (行尾)' },
-      { value: 'Ctrl+Enter', label: 'Ctrl + Enter' },
-    ]
-    const DISMISS_CHOICES = [
-      { value: 'Escape', label: 'Esc' },
-      { value: 'Shift+Escape', label: 'Shift + Esc' },
-    ]
-
-    function loadKeyConfig() {
-      const fallback = { accept: 'Tab', dismiss: 'Escape' }
-      try {
-        const raw = localStorage.getItem(LS_KEYS)
-        if (!raw) return fallback
-        const parsed = JSON.parse(raw)
-        if (parsed === null || typeof parsed !== 'object') return fallback
-        const out = { accept: fallback.accept, dismiss: fallback.dismiss }
-        if (KEY_CHOICES.some((item) => item.value === parsed.accept)) out.accept = parsed.accept
-        if (DISMISS_CHOICES.some((item) => item.value === parsed.dismiss)) out.dismiss = parsed.dismiss
-        return out
-      } catch (error) {
-        void error
-        return fallback
-      }
-    }
-
-    let keyConfig = loadKeyConfig()
-    /* 宿主快捷键服务(可选): 用于冲突检测; 由 apply() 注入 */
-    let shortcutsRef = null
-
-    function saveKeyConfig(next) {
-      keyConfig = next
-      try { localStorage.setItem(LS_KEYS, JSON.stringify(next)) } catch (error) { void error }
-    }
-
-    const LS_ROUTE = NS + '.route.v1'
-    const LS_FALLBACK = NS + '.fallback.v1'
-    const LS_LAYERS = NS + '.layers.v1'
-
-    /* 每种词条一个开关。默认值按实测接受率决定: 个人词库/约束/模型开,
-       暖色回合建议(0.8%)、方向轨迹(0%)、斜杠指令(0%) 默认关。 */
-    const LAYER_DEFS = [
-      { key: 'learned', label: '个人词库', hint: '你自己说过、被沉淀下来的词' },
-      { key: 'constraints', label: '约束短语', hint: '提示词条款（如“先给方案再动手”）' },
-      { key: 'nouns', label: '名词术语', hint: '串口调试、LVGL 这类专业名词' },
-      { key: 'custom', label: '外部导入', hint: '设置页导入的词库文件' },
-      { key: 'direction', label: '方向轨迹', hint: '技术栈的“下一站”建议' },
-      { key: 'commands', label: '斜杠指令', hint: '/plan、/gcc 这类命令' },
-      { key: 'llm', label: '模型整句预测', hint: '蓝色整句（消耗 token）' },
-      { key: 'suggest', label: '回合建议', hint: '暖色下一步（消耗 token）' },
-    ]
-    const LAYER_DEFAULTS = { learned: true, constraints: true, nouns: true, custom: true, direction: false, commands: false, llm: true, suggest: false }
-
-    /* 设置页选定的 provider/model; 未选则留空走服务端默认路由 */
-    function loadRouteConfig() {
-      try {
-        const raw = localStorage.getItem(LS_ROUTE)
-        if (!raw) return { provider: '', model: '' }
-        const parsed = JSON.parse(raw)
-        if (parsed === null || typeof parsed !== 'object') return { provider: '', model: '' }
-        return {
-          provider: typeof parsed.provider === 'string' ? parsed.provider : '',
-          model: typeof parsed.model === 'string' ? parsed.model : '',
-        }
-      } catch (error) {
-        void error
-        return { provider: '', model: '' }
-      }
-    }
-
-    function saveRouteConfig(next) {
-      try { localStorage.setItem(LS_ROUTE, JSON.stringify(next)) } catch (error) { void error }
-    }
-
-    /* 是否允许"同 provider 内换模型重试"。默认关闭: 用户不点头, 绝不多花一分钱。
-       跨 provider 回退在服务端已被永久禁止, 这里只是同 provider 内的模型替换。 */
-    function readFallbackEnabled() {
-      try { return localStorage.getItem(LS_FALLBACK) === '1' } catch (error) { void error; return false }
-    }
-
-    function writeFallbackEnabled(on) {
-      try { localStorage.setItem(LS_FALLBACK, on ? '1' : '0') } catch (error) { void error }
-    }
-
-    function loadLayerConfig() {
-      const out = Object.assign({}, LAYER_DEFAULTS)
-      try {
-        const raw = localStorage.getItem(LS_LAYERS)
-        if (raw !== null && raw !== '') {
-          const parsed = JSON.parse(raw)
-          if (parsed !== null && typeof parsed === 'object' && Array.isArray(parsed) === false) {
-            for (const def of LAYER_DEFS) {
-              if (typeof parsed[def.key] === 'boolean') out[def.key] = parsed[def.key]
-            }
-          }
-        }
-      } catch (error) {
-        void error
-      }
-      return out
-    }
-
-    let layerConfig = loadLayerConfig()
-
-    function layerOn(key) {
-      return layerConfig[key] !== false
-    }
-
-    function saveLayerConfig(next) {
-      layerConfig = Object.assign({}, LAYER_DEFAULTS, next)
-      try { localStorage.setItem(LS_LAYERS, JSON.stringify(layerConfig)) } catch (error) { void error }
-      window.dispatchEvent(new Event(NS + ':dicts'))
-    }
-
-    function readModelEnabled() {
-      try { return localStorage.getItem(LS_MODEL) !== '0' } catch (error) { void error; return true }
-    }
-
-    function writeModelEnabled(on) {
-      try { localStorage.setItem(LS_MODEL, on ? '1' : '0') } catch (error) { void error }
-    }
-
-    /* 键位字符串 -> 事件匹配 */
-    function keyMatches(ev, spec) {
-      if (typeof spec !== 'string' || typeof ev.key !== 'string') return false
-      const parts = spec.split('+')
-      const key = parts[parts.length - 1]
-      const needCtrl = parts.includes('Ctrl')
-      const needShift = parts.includes('Shift')
-      const needAlt = parts.includes('Alt')
-      if (needCtrl !== (ev.ctrlKey === true)) return false
-      if (needShift !== (ev.shiftKey === true)) return false
-      if (needAlt !== (ev.altKey === true)) return false
-      if (key === 'Space') return ev.key === ' ' || ev.key === 'Spacebar'
-      return ev.key === key
-    }
-
-    /* 宿主的 binding 形状是 { code: 'Tab', modifiers: ['primary'|'shift'|'alt'] },
-       'primary' 在 Windows 上即 Ctrl。把我们的键位字符串翻译成它。 */
-    function specToBinding(spec) {
-      const parts = String(spec).split('+')
-      const key = parts[parts.length - 1]
-      const modifiers = []
-      if (parts.includes('Ctrl')) modifiers.push('primary')
-      if (parts.includes('Shift')) modifiers.push('shift')
-      if (parts.includes('Alt')) modifiers.push('alt')
-      return { code: key === 'Ctrl' ? 'Tab' : key, modifiers }
-    }
-
-    /* 把内部的 inspect 方式收敛成"我用了哪些键"的可读描述 */
-    function describeKeys(shortcuts, spec) {
-      if (shortcuts === null || shortcuts === undefined || typeof shortcuts.describeBinding !== 'function') return null
-      try {
-        const result = shortcuts.describeBinding(specToBinding(spec))
-        if (result === null || typeof result !== 'object') return null
-        return {
-          keys: Array.isArray(result.keys) ? result.keys : [],
-          issue: typeof result.issue === 'string' ? result.issue : null,
-          conflicts: Array.isArray(result.conflicts) ? result.conflicts : [],
-        }
-      } catch (error) {
-        void error
-        return null
-      }
-    }
-
-    function GhostSettingsCard(props) {
-      const React2 = React
-      const [tick, setTick] = React2.useState(0)
-      const [query, setQuery] = React2.useState('')
-      const [layer, setLayer] = React2.useState('all')
-      const [routeSel, setRouteSel] = React2.useState(loadRouteConfig())
-      const [catalog, setCatalog] = React2.useState({ providers: [], models: {} })
-      const [testState, setTestState] = React2.useState('')
-      const [metrics, setMetrics] = React2.useState({ events: [], totals: null })
-      const fileRef = React2.useRef(null)
-      const [, force] = React2.useState(0)
-
-      React2.useEffect(() => {
-        const bump = () => setTick((value) => value + 1)
-        window.addEventListener(NS + ':dicts', bump)
-        window.addEventListener('storage', bump)
-        const timer = setInterval(bump, 2000)
-        return () => {
-          window.removeEventListener(NS + ':dicts', bump)
-          window.removeEventListener('storage', bump)
-          clearInterval(timer)
-        }
-      }, [])
-
-      /* 拉取宿主可用的 provider/model 目录(设置页的模型选择用) */
-      React2.useEffect(() => {
-        let alive = true
-        fetch(API_BASE + '/providers').then((resp) => resp.json()).then((body) => {
-          if (alive !== true) return
-          if (body === null || typeof body !== 'object' || body.ok !== true) return
-          const data = body.data !== null && typeof body.data === 'object' ? body.data : {}
-          setCatalog({
-            providers: Array.isArray(data.providers) ? data.providers : [],
-            models: data.models !== null && typeof data.models === 'object' ? data.models : {},
-          })
-        }).catch((error) => { void error })
-        return () => { alive = false }
-      }, [])
-
-      /* 流量监控: 设置页打开期间每 2 秒拉一次(很轻, 一个 GET) */
-      React2.useEffect(() => {
-        let alive = true
-        const pull = () => {
-          fetch(API_BASE + '/metrics').then((resp) => resp.json()).then((body) => {
-            if (alive !== true) return
-            if (body === null || typeof body !== 'object' || body.ok !== true) return
-            const data = body.data !== null && typeof body.data === 'object' ? body.data : {}
-            setMetrics({
-              events: Array.isArray(data.events) ? data.events : [],
-              totals: data.totals !== null && typeof data.totals === 'object' ? data.totals : null,
-            })
-          }).catch((error) => { void error })
-        }
-        pull()
-        const timer = setInterval(pull, 2000)
-        return () => { alive = false; clearInterval(timer) }
-      }, [])
-
-      const rowStyle = { display: 'flex', alignItems: 'center', gap: '10px', padding: '6px 0', borderBottom: '1px solid var(--dsw-alias-border-subtle, rgba(128,128,128,.18))' }
-      const muted = { color: 'var(--dsw-alias-fg-muted, #8a8a8a)', fontSize: '12px' }
-      const badge = { display: 'inline-block', padding: '1px 6px', borderRadius: '4px', fontSize: '11px', background: 'var(--dsw-alias-bg-raised, rgba(128,128,128,.14))' }
-      const sectionTitle = { margin: '14px 0 6px', fontWeight: 600, fontSize: '13px' }
-      const selectStyle = { padding: '2px 6px', borderRadius: '4px', background: 'var(--dsw-alias-bg-raised, rgba(128,128,128,.12))', color: 'inherit', border: '1px solid var(--dsw-alias-border-subtle, rgba(128,128,128,.3))' }
-
-      const enabled = readEnabled()
-      const modelOn = readModelEnabled()
-      const shortcuts = shortcutsRef
-      const acceptInfo = describeKeys(shortcuts, keyConfig.accept)
-      const dismissInfo = describeKeys(shortcuts, keyConfig.dismiss)
-
-      const dicts = builtinDicts
-      const nouns = Array.isArray(dicts.nouns) ? dicts.nouns : []
-      const constraints = Array.isArray(dicts.constraints) ? dicts.constraints : []
-      const commands = Array.isArray(dicts.commands) ? dicts.commands : []
-      const domains = dicts.directions !== undefined && dicts.directions !== null && Array.isArray(dicts.directions.domains) ? dicts.directions.domains : []
-      const learnedKeys = Object.keys(learnedStore)
-      const acceptedKeys = Object.keys(acceptedStore)
-      /* 每层实测数据: 展示 / 接受 / 接受率(用于开关旁的决策依据) */
-      const layerStats = {}
-      for (const stat of Object.values(acceptedStore)) {
-        if (stat === null || typeof stat !== 'object') continue
-        const key = typeof stat.layer === 'string' ? stat.layer : 'unknown'
-        const row = layerStats[key] || (layerStats[key] = { shown: 0, accepted: 0 })
-        row.shown += Number(stat.shown) || 0
-        row.accepted += Number(stat.accepted) || 0
-      }
-
-      const textOf = (entry) => (typeof entry === 'string' ? entry : (entry !== null && typeof entry === 'object' && typeof entry.text === 'string' ? entry.text : ''))
-      const rows = []
-      const pushRows = (list, source) => {
-        for (const entry of list) {
-          const text = textOf(entry)
-          if (text === '') continue
-          rows.push({ text, source })
-        }
-      }
-      pushRows(nouns, '内置·名词')
-      pushRows(constraints, '内置·约束')
-      pushRows(commands, '内置·指令')
-      for (const entry of customEntries) rows.push({ text: entry.text, source: '外部导入' })
-      for (const key of learnedKeys) rows.push({ text: key, source: '个人学习' })
-      const statsOf = (text) => acceptedStore[normalizeText(text)] || null
-      const filter = layer === 'all' ? null : layer
-      const q = query.trim().toLowerCase()
-      const filtered = rows.filter((row) => {
-        if (filter !== null && row.source.indexOf(filter) === -1) return false
-        if (q === '') return true
-        return row.text.toLowerCase().indexOf(q) !== -1
-      }).slice(0, 300)
-
-      return E('div', { 'data-ghost-settings': '', style: { display: 'flex', flexDirection: 'column', gap: '4px' } },
-        E('div', { style: sectionTitle }, '快捷键'),
-        E('div', { style: rowStyle },
-          E('span', { style: { minWidth: '96px' } }, '接受补全'),
-          E('select', {
-            style: selectStyle,
-            value: keyConfig.accept,
-            onChange: (ev) => { saveKeyConfig(Object.assign({}, keyConfig, { accept: ev.target.value })); force((n) => n + 1) },
-          }, KEY_CHOICES.map((choice) => E('option', { key: choice.value, value: choice.value }, choice.label))),
-          acceptInfo === null
-            ? E('span', { style: muted }, '宿主快捷键服务不可用, 无法检测冲突')
-            : (acceptInfo.conflicts.length > 0
-              ? E('span', { style: { ...muted, color: 'var(--dsw-alias-fg-warning, #d9822b)' } }, '被占用: ' + acceptInfo.conflicts.join(', '))
-              : E('span', { style: muted }, '未发现冲突')),
-        ),
-        E('div', { style: rowStyle },
-          E('span', { style: { minWidth: '96px' } }, '取消/换候选'),
-          E('select', {
-            style: selectStyle,
-            value: keyConfig.dismiss,
-            onChange: (ev) => { saveKeyConfig(Object.assign({}, keyConfig, { dismiss: ev.target.value })); force((n) => n + 1) },
-          }, DISMISS_CHOICES.map((choice) => E('option', { key: choice.value, value: choice.value }, choice.label))),
-          dismissInfo === null
-            ? E('span', { style: muted }, '—')
-            : (dismissInfo.conflicts.length > 0
-              ? E('span', { style: { ...muted, color: 'var(--dsw-alias-fg-warning, #d9822b)' } }, '被占用: ' + dismissInfo.conflicts.join(', '))
-              : E('span', { style: muted }, '未发现冲突')),
-        ),
-        E('div', { style: { ...muted, marginTop: '4px' } }, '说明: 输入框内的 Tab / Esc 由插件接管; 若与宿主命令冲突会在此提示, 换一个键即可。'),
-
-        E('div', { style: sectionTitle }, '模型'),
-        E('div', { style: rowStyle },
-          E('span', { style: { minWidth: '96px' } }, '预测模型'),
-          E('select', {
-            style: selectStyle,
-            value: routeSel.provider,
-            onChange: (ev) => {
-              const provider = ev.target.value
-              const next = { provider, model: '' }
-              saveRouteConfig(next)
-              setRouteSel(next)
-            },
-          },
-            E('option', { value: '' }, '自动(默认路由)'),
-            catalog.providers.map((provider) => E('option', { key: provider, value: provider }, provider)),
-          ),
-          E('select', {
-            style: selectStyle,
-            value: routeSel.model,
-            disabled: routeSel.provider === '',
-            onChange: (ev) => {
-              const next = { provider: routeSel.provider, model: ev.target.value }
-              saveRouteConfig(next)
-              setRouteSel(next)
-            },
-          },
-            E('option', { value: '' }, routeSel.provider === '' ? '—' : '自动'),
-            (catalog.models[routeSel.provider] || []).map((model) => E('option', { key: model, value: model }, model)),
-          ),
-          E('button', {
-            type: 'button',
-            style: { ...selectStyle, cursor: 'pointer' },
-            onClick: () => {
-              if (routeSel.provider === '' || routeSel.model === '') { setTestState('请先选 provider 与模型'); return }
-              setTestState('测试中…')
-              fetch(API_BASE + '/probe', {
-                method: 'POST',
-                headers: { 'content-type': 'application/json' },
-                body: JSON.stringify({ variant: 'prepare-session', prompt: '用一句中文打个招呼', route: routeSel, sessionId: currentSessionId() }),
-              }).then((resp) => resp.json()).then((body) => {
-                const first = body !== null && typeof body === 'object' && body.data !== null && typeof body.data === 'object' && Array.isArray(body.data.results) ? body.data.results[0] : null
-                if (first === null) { setTestState('测试失败: 无结果'); return }
-                if (typeof first.error === 'string' && first.error !== '') { setTestState('失败: ' + first.error.slice(0, 80)); return }
-                const text = typeof first.text === 'string' && first.text !== '' ? first.text : '(空响应)'
-                setTestState('OK: ' + text.slice(0, 60))
-              }).catch((error) => { setTestState('失败: ' + (error && error.message ? error.message : String(error))) })
-            },
-          }, '测试'),
-        ),
-        E('div', { style: { ...muted, marginTop: '2px' } }, routeSel.provider === '' ? '当前: 自动(优先 opencode-go 套餐, 默认 deepseek-v4.1-flash; 不可用会自动回落)' : ('当前: ' + routeSel.provider + ' / ' + (routeSel.model === '' ? '自动' : routeSel.model))),
-        E('div', { style: { ...muted, minHeight: '16px' } }, testState),
-
-        E('div', { style: sectionTitle }, '词条类型（每种一个开关）'),
-        LAYER_DEFS.map((def) => {
-          const stat = layerStats[def.key]
-          const rate = stat !== undefined && stat.shown > 0 ? Math.round((stat.accepted / stat.shown) * 100) : null
-          return E('div', { key: def.key, style: rowStyle },
-            E('label', { style: { display: 'flex', gap: '8px', alignItems: 'center', minWidth: '200px' } },
-              E('input', {
-                type: 'checkbox',
-                checked: layerOn(def.key),
-                onChange: (ev) => {
-                  const next = Object.assign({}, layerConfig)
-                  next[def.key] = ev.target.checked
-                  saveLayerConfig(next)
-                  force((n) => n + 1)
-                },
-              }),
-              def.label,
-            ),
-            E('span', { style: { ...muted, flex: 1 } }, def.hint),
-            E('span', { style: { ...muted, minWidth: '150px', textAlign: 'right' } },
-              stat === undefined || stat.shown === 0
-                ? '暂无数据'
-                : ('展示 ' + stat.shown + ' / 接受 ' + stat.accepted + (rate === null ? '' : ' · ' + rate + '%')),
-            ),
-          )
-        }),
-        E('div', { style: { ...muted, marginTop: '4px', lineHeight: '1.6' } },
-          '默认值按实测接受率设定：个人词库(36%)、约束短语(27%)、模型整句(19%) 开启；',
-          E('br'),
-          '回合建议(0.8%)、方向轨迹(0%)、斜杠指令(0%) 默认关闭——它们的模型调用很贵，但几乎没人接受。',
-        ),
-
-        E('div', { style: sectionTitle }, '显示优先级'),
-        E('div', { style: { ...muted, lineHeight: '1.8' } },
-          '1. 宿主菜单 / 弹窗（斜杠菜单、命令弹窗、审批框）—— 最高，虚影自动让位',
-          E('br'),
-          '2. 输入法组合态 —— 虚影隐藏，Tab 不被拦截',
-          E('br'),
-          '3. 输入框为空 → 回合建议（暖色）；输入框有内容 → 只有模型预测（蓝色）',
-          E('br'),
-          '   词库命中的候选不再单独显示，而是作为「参考约束」喂给模型，由模型统一输出',
-          E('br'),
-          '4. Placeholder —— 虚影出现时自动隐藏，虚影消失后恢复',
-        ),
-
-        /* 回退开关: 默认关闭。跨 provider 回退在服务端永久禁止。 */
-        E('div', { style: rowStyle },
-          E('label', { style: { display: 'flex', gap: '8px', alignItems: 'center' } },
-            E('input', {
-              type: 'checkbox',
-              checked: readFallbackEnabled(),
-              onChange: (ev) => { writeFallbackEnabled(ev.target.checked); force((n) => n + 1) },
-            }),
-            '允许失败时自动换用同一 provider 内的其它模型',
-          ),
-        ),
-        E('div', { style: { ...muted, marginTop: '2px', lineHeight: '1.6' } },
-          '默认关闭：只调用你选定的那一个模型，失败就不显示预测，绝不会动别的官方通道。',
-          E('br'),
-          '跨 provider 回退已永久禁止（不会自动切到原厂账号/API 计费）。',
-        ),
-
-        E('div', { style: sectionTitle }, '开关'),
-        E('div', { style: rowStyle },
-          E('label', { style: { display: 'flex', gap: '8px', alignItems: 'center' } },
-            E('input', {
-              type: 'checkbox',
-              checked: enabled,
-              onChange: (ev) => { try { localStorage.setItem(LS_ENABLED, ev.target.checked ? '1' : '0') } catch (error) { void error } window.dispatchEvent(new Event(NS + ':dicts')); force((n) => n + 1) },
-            }),
-            '启用幽灵补全',
-          ),
-        ),
-        E('div', { style: rowStyle },
-          E('label', { style: { display: 'flex', gap: '8px', alignItems: 'center' } },
-            E('input', {
-              type: 'checkbox',
-              checked: modelOn,
-              onChange: (ev) => { writeModelEnabled(ev.target.checked); force((n) => n + 1) },
-            }),
-            '启用模型预测(整句)',
-          ),
-        ),
-
-        E('div', { style: sectionTitle }, '流量监控'),
-        E('div', { style: { ...muted, display: 'flex', gap: '8px', flexWrap: 'wrap' } },
-          E('span', { style: badge }, '请求 ' + (metrics.totals === null ? 0 : (metrics.totals.count || 0))),
-          E('span', { style: badge }, '输入 ' + (metrics.totals === null ? 0 : (metrics.totals.inputTokens || 0)) + ' tok'),
-          E('span', { style: badge }, '输出 ' + (metrics.totals === null ? 0 : (metrics.totals.outputTokens || 0)) + ' tok'),
-          E('span', { style: badge }, '平均 ' + (metrics.totals === null ? 0 : (metrics.totals.avgMs || 0)) + ' ms'),
-        ),
-        E('div', { style: { maxHeight: '190px', overflowY: 'auto', marginTop: '6px', fontSize: '12px' } },
-          metrics.events.length === 0
-            ? E('div', { style: muted }, '还没有请求记录 —— 在输入框里打几个字、或等一轮对话，就会出现在这里')
-            : metrics.events.slice().reverse().slice(0, 14).map((event, index) => E('div', {
-              key: String(event.seq === undefined ? index : event.seq),
-              style: { display: 'flex', gap: '8px', alignItems: 'center', padding: '2px 0' },
-            },
-              E('span', { style: { ...badge, minWidth: '46px', textAlign: 'center' } }, event.kind === 'suggest' ? '建议' : '预测'),
-              E('span', { style: { flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } },
-                String(event.provider || '') + '/' + String(event.model || '')),
-              E('span', { style: { width: '62px', textAlign: 'right' } }, String(event.ms || 0) + ' ms'),
-              E('span', { style: { width: '92px', textAlign: 'right' } },
-                String(event.inputTokens || 0) + ' / ' + String(event.outputTokens || 0) + ' tok'),
-              E('span', {
-                style: { width: '18px', textAlign: 'center', color: event.ok === true ? 'inherit' : 'var(--dsw-alias-fg-warning, #d9822b)' },
-              }, event.ok === true ? '✓' : '✗'),
-            )),
-        ),
-        E('div', { style: { ...muted, marginTop: '2px' } },
-          '只统计本插件发起的模型调用（预测 / 回合建议），保留最近 50 条；输入/输出为 token 数，耗时为服务端到完成的时间。'),
-        '',
-        E('div', { style: sectionTitle }, '词库概览'),
-        E('div', { style: { display: 'flex', flexWrap: 'wrap', gap: '8px', ...muted } },
-          E('span', { style: badge }, '名词 ' + nouns.length),
-          E('span', { style: badge }, '约束 ' + constraints.length),
-          E('span', { style: badge }, '指令 ' + commands.length),
-          E('span', { style: badge }, '方向轨迹 ' + domains.length + ' 个领域'),
-          E('span', { style: badge }, '个人学习 ' + learnedKeys.length),
-          E('span', { style: badge }, '接受统计 ' + acceptedKeys.length),
-          E('span', { style: badge }, '外部导入 ' + customEntries.length),
-        ),
-        E('div', { style: { ...muted, marginTop: '6px' } },
-          '来源: 内置词库(assets/builtin-dicts.json) · 个人学习(你发送过的消息自动沉淀) · 社区包(package/packs/*.json) · 方向层(内置轨迹的下一站建议)',
-        ),
-
-        E('div', { style: sectionTitle }, '外部词库'),
-        E('div', { style: { display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' } },
-          E('input', {
-            type: 'file',
-            accept: '.json,.txt,.md,.csv,application/json,text/plain',
-            ref: fileRef,
-            style: { display: 'none' },
-            onChange: (ev) => {
-              const input = ev.target
-              const file = input.files && input.files[0]
-              if (!file) return
-              file.text().then((raw) => {
-                const parsed = parseImportText(raw, file.name)
-                if (parsed.length === 0) { setTestState('导入失败: 文件里没有可用词条'); return }
-                const merged = customEntries.slice()
-                const seen = new Set(merged.map((entry) => normalizeText(entry.text)))
-                for (const item of parsed) {
-                  const key = normalizeText(item.text)
-                  if (seen.has(key)) continue
-                  seen.add(key)
-                  merged.push(item)
-                }
-                saveCustomEntries(merged.slice(0, 2000))
-                window.dispatchEvent(new Event(NS + ':dicts'))
-                setTestState('已导入 ' + parsed.length + ' 条, 当前外部词库共 ' + merged.length + ' 条')
-                input.value = ''
-              }).catch((error) => {
-                setTestState('读取文件失败: ' + (error && error.message ? error.message : String(error)))
-                input.value = ''
-              })
-            },
-          }),
-          E('button', {
-            type: 'button',
-            style: { ...selectStyle, cursor: 'pointer' },
-            onClick: () => { if (fileRef.current) fileRef.current.click() },
-          }, '导入词库文件'),
-          E('button', {
-            type: 'button',
-            style: { ...selectStyle, cursor: 'pointer' },
-            onClick: () => {
-              saveCustomEntries([])
-              window.dispatchEvent(new Event(NS + ':dicts'))
-              setTestState('已清空外部词库')
-            },
-          }, '清空'),
-          E('span', { style: muted }, '当前 ' + customEntries.length + ' 条'),
-        ),
-        E('div', { style: { ...muted, marginTop: '4px' } }, '支持 .txt / .md（每行一条，可用 # 注释）、.csv（取第一列）、.json（字符串数组 / {nouns,constraints,commands} / ghost-pack）。导入的词条与内置词库同级参与补全，可用上方搜索框查看与来源筛选。'),
-
-        E('div', { style: sectionTitle }, '词库与预测词来源'),
-        E('div', { style: { display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' } },
-          E('input', {
-            placeholder: '搜索词条…',
-            value: query,
-            onChange: (ev) => setQuery(ev.target.value),
-            style: { ...selectStyle, minWidth: '200px', padding: '4px 8px' },
-          }),
-          E('select', { style: selectStyle, value: layer, onChange: (ev) => setLayer(ev.target.value) },
-            E('option', { value: 'all' }, '全部来源'),
-            E('option', { value: '内置·名词' }, '内置·名词'),
-            E('option', { value: '内置·约束' }, '内置·约束'),
-            E('option', { value: '内置·指令' }, '内置·指令'),
-            E('option', { value: '个人学习' }, '个人学习'),
-            E('option', { value: '外部导入' }, '外部导入'),
-          ),
-          E('span', { style: muted }, '匹配 ' + filtered.length + ' 条'),
-        ),
-        E('div', { style: { maxHeight: '260px', overflowY: 'auto', marginTop: '6px' } },
-          filtered.length === 0
-            ? E('div', { style: muted }, '没有匹配的词条')
-            : filtered.map((row, index) => {
-              const stat = statsOf(row.text)
-              return E('div', { key: row.text + ':' + index, style: { display: 'flex', gap: '8px', alignItems: 'center', padding: '3px 0', fontSize: '12px' } },
-                E('span', { style: { ...badge, minWidth: '74px', textAlign: 'center' } }, row.source),
-                E('span', { style: { flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, row.text),
-                stat === null
-                  ? E('span', { style: muted }, '—')
-                  : E('span', { style: muted }, '见' + stat.shown + ' / 收' + stat.accepted),
-              )
-            }),
-        ),
-      )
-    }
-
-    return { name: NS, inject: [], apply }
+    return GC.require('entry')
   },
 })

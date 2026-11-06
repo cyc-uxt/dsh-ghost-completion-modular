@@ -13,7 +13,7 @@
  */
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { normalizeText, tokenizeForLearning, buildIndex, complete, locateToken, detectDirection, directionCandidates, applyQuality, parseExternalWordlist } from '../src/engine.js'
+import { normalizeText, tokenizeForLearning, buildIndex, complete, locateToken, detectDirection, directionCandidates, applyQuality, parseExternalWordlist } from '../src/shared/engine.js'
 
 test('normalizeText: lower-cases and tolerates non-strings', () => {
   assert.equal(normalizeText('Hello 世界'), 'hello 世界')
