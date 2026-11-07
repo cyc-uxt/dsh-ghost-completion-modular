@@ -2,22 +2,21 @@ GC.define("settings-card", function (require) {
   'use strict'
   const React = require('react')
   const E = React.createElement
-  const { NS, API_BASE, LS_ENABLED, SETTINGS_KEY } = require('constants')
+  const { NS, API_BASE } = require('constants')
   const { normalizeText } = require('engine')
-  const runtime = require('runtime')
   const config = require('config')
   const dictionary = require('dictionary')
   const stores = require('stores')
   const { currentSessionId } = require('context')
   const {
-    readEnabled, readModelEnabled, writeModelEnabled, readFallbackEnabled, writeFallbackEnabled,
+    readEnabled, writeEnabled, readModelEnabled, writeModelEnabled, readFallbackEnabled, writeFallbackEnabled,
     layerOn, saveLayerConfig, describeKeys, loadRouteConfig, saveRouteConfig,
     LAYER_DEFS, KEY_CHOICES, DISMISS_CHOICES, saveKeyConfig,
   } = config
   const { saveCustomEntries, parseImportText } = dictionary
 function GhostSettingsCard(props) {
   const React2 = React
-  const [tick, setTick] = React2.useState(0)
+  const [, setTick] = React2.useState(0)
   const [query, setQuery] = React2.useState('')
   const [layer, setLayer] = React2.useState('all')
   const [routeSel, setRouteSel] = React2.useState(loadRouteConfig())
@@ -90,17 +89,10 @@ function GhostSettingsCard(props) {
   const constraints = Array.isArray(dicts.constraints) ? dicts.constraints : []
   const commands = Array.isArray(dicts.commands) ? dicts.commands : []
   const domains = dicts.directions !== undefined && dicts.directions !== null && Array.isArray(dicts.directions.domains) ? dicts.directions.domains : []
-  const learnedKeys = Object.keys(stores.learnedStore)
-  const acceptedKeys = Object.keys(stores.acceptedStore)
+  const learnedKeys = stores.learnedTexts()
+  const acceptedKeys = stores.acceptedTexts()
   /* 每层实测数据: 展示 / 接受 / 接受率(用于开关旁的决策依据) */
-  const layerStats = {}
-  for (const stat of Object.values(stores.acceptedStore)) {
-    if (stat === null || typeof stat !== 'object') continue
-    const key = typeof stat.layer === 'string' ? stat.layer : 'unknown'
-    const row = layerStats[key] || (layerStats[key] = { shown: 0, accepted: 0 })
-    row.shown += Number(stat.shown) || 0
-    row.accepted += Number(stat.accepted) || 0
-  }
+  const layerStats = stores.acceptedLayerTotals()
 
   const textOf = (entry) => (typeof entry === 'string' ? entry : (entry !== null && typeof entry === 'object' && typeof entry.text === 'string' ? entry.text : ''))
   const rows = []
@@ -116,7 +108,7 @@ function GhostSettingsCard(props) {
   pushRows(commands, '内置·指令')
   for (const entry of dictionary.getCustomEntries()) rows.push({ text: entry.text, source: '外部导入' })
   for (const key of learnedKeys) rows.push({ text: key, source: '个人学习' })
-  const statsOf = (text) => stores.acceptedStore[normalizeText(text)] || null
+  const statsOf = (text) => stores.acceptedStatOf(text)
   const filter = layer === 'all' ? null : layer
   const q = query.trim().toLowerCase()
   const filtered = rows.filter((row) => {
@@ -275,7 +267,7 @@ function GhostSettingsCard(props) {
         E('input', {
           type: 'checkbox',
           checked: enabled,
-          onChange: (ev) => { try { localStorage.setItem(LS_ENABLED, ev.target.checked ? '1' : '0') } catch (error) { void error } window.dispatchEvent(new Event(NS + ':dicts')); force((n) => n + 1) },
+          onChange: (ev) => { writeEnabled(ev.target.checked); window.dispatchEvent(new Event(NS + ':dicts')); force((n) => n + 1) },
         }),
         '启用幽灵补全',
       ),

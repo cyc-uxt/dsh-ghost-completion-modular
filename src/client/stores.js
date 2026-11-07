@@ -169,6 +169,123 @@ function learnFromText(message) {
   return true
 }
 
+/* ---- 对外视图：entry 的形状只在本文件内定义 ----
+    UI / 词库 / 调试桥一律通过下面这些函数读写；改字段不需要碰它们。 */
+
+/** Learned tokens keyed by text (read-only view; do not mutate). */
+function learnedMap() {
+  return learnedStore
+}
+
+/** Show/accept statistics keyed by normalized text (read-only view). */
+function acceptedMap() {
+  return acceptedStore
+}
+
+/** Learned token list (settings card). */
+function learnedTexts() {
+  return Object.keys(learnedStore)
+}
+
+/** Statistic keys (settings card). */
+function acceptedTexts() {
+  return Object.keys(acceptedStore)
+}
+
+/** One statistic for a candidate text, or null. */
+function acceptedStatOf(text) {
+  const stat = acceptedStore[normalizeText(String(text === undefined || text === null ? '' : text))]
+  return stat === undefined ? null : stat
+}
+
+/** shown/accepted totals per source layer (settings card). */
+function acceptedLayerTotals() {
+  const out = {}
+  for (const stat of Object.values(acceptedStore)) {
+    if (stat === null || typeof stat !== 'object') continue
+    const key = typeof stat.layer === 'string' ? stat.layer : 'unknown'
+    const row = out[key] || (out[key] = { shown: 0, accepted: 0 })
+    row.shown += Number(stat.shown) || 0
+    row.accepted += Number(stat.accepted) || 0
+  }
+  return out
+}
+
+/** Adopt community-pack popularity for entries WITHOUT local history. */
+function adoptPopularity(popularity) {
+  if (popularity === null || typeof popularity !== 'object' || Array.isArray(popularity)) return false
+  let changed = false
+  for (const entry of Object.entries(popularity)) {
+    const key = normalizeText(entry[0])
+    const stat = entry[1]
+    if (key === '' || stat === null || typeof stat !== 'object') continue
+    if (acceptedStore[key] !== undefined) continue
+    acceptedStore[key] = { shown: Number(stat.shown) || 0, accepted: Number(stat.accepted) || 0, layer: 'pack', last: 0 }
+    changed = true
+  }
+  if (changed) runtime.markIndexDirty()
+  return changed
+}
+
+/** Merge an exported pack's popularity (counts take max). */
+function mergePopularity(popularity) {
+  if (popularity === null || typeof popularity !== 'object' || Array.isArray(popularity)) return false
+  let changed = false
+  for (const entry of Object.entries(popularity)) {
+    const key = normalizeText(entry[0])
+    const incoming = entry[1]
+    if (key === '' || incoming === null || typeof incoming !== 'object') continue
+    const shown = Number(incoming.shown) || 0
+    const accepted = Number(incoming.accepted) || 0
+    const stat = acceptedStore[key]
+    if (stat === undefined) {
+      acceptedStore[key] = { shown, accepted, layer: 'pack', last: 0 }
+    } else {
+      stat.shown = Math.max(stat.shown, shown)
+      stat.accepted = Math.max(stat.accepted, accepted)
+    }
+    changed = true
+  }
+  if (changed) {
+    capAccepted(acceptedStore, ACCEPTED_CAP)
+    runtime.markIndexDirty()
+    saveAcceptedSoon()
+  }
+  return changed
+}
+
+/** Merge an exported pack's learned tokens (counts take max). */
+function mergeLearned(learned) {
+  if (learned === null || typeof learned !== 'object' || Array.isArray(learned)) return false
+  let changed = false
+  for (const entry of Object.entries(learned)) {
+    const text = entry[0]
+    const incoming = entry[1]
+    if (typeof text !== 'string' || text === '' || incoming === null || typeof incoming !== 'object') continue
+    const count = Number(incoming.count) || 0
+    const last = Number(incoming.last) || 0
+    const stat = learnedStore[text]
+    if (stat === undefined) {
+      learnedStore[text] = { count, last }
+      changed = true
+    } else {
+      if (count > stat.count) { stat.count = count; changed = true }
+      if (last > stat.last) { stat.last = last; changed = true }
+    }
+  }
+  if (changed) {
+    capLearned(learnedStore, LEARNED_CAP)
+    runtime.markIndexDirty()
+    scheduleLearnedWrite()
+  }
+  return changed
+}
+
+/** Session context for the direction and prediction layers. */
+function sessionSnapshot() {
+  return { texts: sessionTexts, tokens: sessionTokens, sendCount: sessionSendCount }
+}
+
 /** Force both throttled writes to disk now (called when the overlay unmounts). */
 function flushStores() {
   flushLearnedWrite()
@@ -177,5 +294,9 @@ function flushStores() {
   try { localStorage.setItem(LS_ACCEPTED, JSON.stringify(acceptedStore)) } catch (error) { void error }
 }
 
-  return { learnedStore, acceptedStore, loadAccepted, capAccepted, saveAcceptedSoon, markShown, markAccepted, capLearned, loadLearned, flushLearnedWrite, flushStores, scheduleLearnedWrite, learnFromText, sessionTexts, sessionTokens, sessionSendCount }
+  return {
+    markShown, markAccepted, learnFromText, flushStores,
+    learnedMap, acceptedMap, learnedTexts, acceptedTexts, acceptedStatOf, acceptedLayerTotals,
+    adoptPopularity, mergePopularity, mergeLearned, sessionSnapshot,
+  }
 })

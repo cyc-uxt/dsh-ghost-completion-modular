@@ -3,7 +3,6 @@ GC.define("config", function (require) {
   const {
     NS, LS_KEYS, LS_MODEL, LS_ROUTE, LS_FALLBACK, LS_LAYERS, LS_ENABLED,
   } = require('constants')
-  const runtime = require('runtime')
 const KEY_CHOICES = [
   { value: 'Tab', label: 'Tab' },
   { value: 'Ctrl+Space', label: 'Ctrl + 空格' },
@@ -174,6 +173,11 @@ function describeKeys(shortcuts, spec) {
   function setShortcutsRef(service) { shortcutsRef = service }
 
   /** Master switch: localStorage '0' disables the whole overlay. */
+/** Master switch: persist the overlay on/off state. */
+  function writeEnabled(on) {
+    try { localStorage.setItem(LS_ENABLED, on ? '1' : '0') } catch (error) { void error }
+  }
+
   function readEnabled() {
     try {
       return localStorage.getItem(LS_ENABLED) !== '0'
@@ -186,7 +190,7 @@ function describeKeys(shortcuts, spec) {
   return {
     KEY_CHOICES, DISMISS_CHOICES, LAYER_DEFS, currentKeyConfig, getLayerConfig,
     getShortcutsRef, setShortcutsRef, saveKeyConfig, layerOn, saveLayerConfig,
-    readEnabled, readModelEnabled, writeModelEnabled, readFallbackEnabled, writeFallbackEnabled,
+    readEnabled, writeEnabled, readModelEnabled, writeModelEnabled, readFallbackEnabled, writeFallbackEnabled,
     loadRouteConfig, saveRouteConfig, keyMatches, specToBinding, describeKeys,
   }
 })

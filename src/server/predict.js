@@ -13,7 +13,7 @@ import { attemptPredict } from './predict-attempt.js'
 import { buildAttemptRoutes, isBadRoute, markBadRoute, routeFromContext } from './predict-route.js'
 import { resetRouteCache } from './route-picker.js'
 import { abortInflight, beginPredict, endPredict, resetStalePredictLock } from './predict-lock.js'
-import { predictDiagnostics, recordPredictError, recordPrediction } from './predict-diagnostics.js'
+import { recordPredictError, recordPrediction } from './predict-diagnostics.js'
 import { PREDICT_TIMEOUT_MS } from './constants.js'
 
 export async function runPredict(prefix, context) {

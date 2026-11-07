@@ -988,6 +988,123 @@ function learnFromText(message) {
   return true
 }
 
+/* ---- 对外视图：entry 的形状只在本文件内定义 ----
+    UI / 词库 / 调试桥一律通过下面这些函数读写；改字段不需要碰它们。 */
+
+/** Learned tokens keyed by text (read-only view; do not mutate). */
+function learnedMap() {
+  return learnedStore
+}
+
+/** Show/accept statistics keyed by normalized text (read-only view). */
+function acceptedMap() {
+  return acceptedStore
+}
+
+/** Learned token list (settings card). */
+function learnedTexts() {
+  return Object.keys(learnedStore)
+}
+
+/** Statistic keys (settings card). */
+function acceptedTexts() {
+  return Object.keys(acceptedStore)
+}
+
+/** One statistic for a candidate text, or null. */
+function acceptedStatOf(text) {
+  const stat = acceptedStore[normalizeText(String(text === undefined || text === null ? '' : text))]
+  return stat === undefined ? null : stat
+}
+
+/** shown/accepted totals per source layer (settings card). */
+function acceptedLayerTotals() {
+  const out = {}
+  for (const stat of Object.values(acceptedStore)) {
+    if (stat === null || typeof stat !== 'object') continue
+    const key = typeof stat.layer === 'string' ? stat.layer : 'unknown'
+    const row = out[key] || (out[key] = { shown: 0, accepted: 0 })
+    row.shown += Number(stat.shown) || 0
+    row.accepted += Number(stat.accepted) || 0
+  }
+  return out
+}
+
+/** Adopt community-pack popularity for entries WITHOUT local history. */
+function adoptPopularity(popularity) {
+  if (popularity === null || typeof popularity !== 'object' || Array.isArray(popularity)) return false
+  let changed = false
+  for (const entry of Object.entries(popularity)) {
+    const key = normalizeText(entry[0])
+    const stat = entry[1]
+    if (key === '' || stat === null || typeof stat !== 'object') continue
+    if (acceptedStore[key] !== undefined) continue
+    acceptedStore[key] = { shown: Number(stat.shown) || 0, accepted: Number(stat.accepted) || 0, layer: 'pack', last: 0 }
+    changed = true
+  }
+  if (changed) runtime.markIndexDirty()
+  return changed
+}
+
+/** Merge an exported pack's popularity (counts take max). */
+function mergePopularity(popularity) {
+  if (popularity === null || typeof popularity !== 'object' || Array.isArray(popularity)) return false
+  let changed = false
+  for (const entry of Object.entries(popularity)) {
+    const key = normalizeText(entry[0])
+    const incoming = entry[1]
+    if (key === '' || incoming === null || typeof incoming !== 'object') continue
+    const shown = Number(incoming.shown) || 0
+    const accepted = Number(incoming.accepted) || 0
+    const stat = acceptedStore[key]
+    if (stat === undefined) {
+      acceptedStore[key] = { shown, accepted, layer: 'pack', last: 0 }
+    } else {
+      stat.shown = Math.max(stat.shown, shown)
+      stat.accepted = Math.max(stat.accepted, accepted)
+    }
+    changed = true
+  }
+  if (changed) {
+    capAccepted(acceptedStore, ACCEPTED_CAP)
+    runtime.markIndexDirty()
+    saveAcceptedSoon()
+  }
+  return changed
+}
+
+/** Merge an exported pack's learned tokens (counts take max). */
+function mergeLearned(learned) {
+  if (learned === null || typeof learned !== 'object' || Array.isArray(learned)) return false
+  let changed = false
+  for (const entry of Object.entries(learned)) {
+    const text = entry[0]
+    const incoming = entry[1]
+    if (typeof text !== 'string' || text === '' || incoming === null || typeof incoming !== 'object') continue
+    const count = Number(incoming.count) || 0
+    const last = Number(incoming.last) || 0
+    const stat = learnedStore[text]
+    if (stat === undefined) {
+      learnedStore[text] = { count, last }
+      changed = true
+    } else {
+      if (count > stat.count) { stat.count = count; changed = true }
+      if (last > stat.last) { stat.last = last; changed = true }
+    }
+  }
+  if (changed) {
+    capLearned(learnedStore, LEARNED_CAP)
+    runtime.markIndexDirty()
+    scheduleLearnedWrite()
+  }
+  return changed
+}
+
+/** Session context for the direction and prediction layers. */
+function sessionSnapshot() {
+  return { texts: sessionTexts, tokens: sessionTokens, sendCount: sessionSendCount }
+}
+
 /** Force both throttled writes to disk now (called when the overlay unmounts). */
 function flushStores() {
   flushLearnedWrite()
@@ -996,7 +1113,11 @@ function flushStores() {
   try { localStorage.setItem(LS_ACCEPTED, JSON.stringify(acceptedStore)) } catch (error) { void error }
 }
 
-  return { learnedStore, acceptedStore, loadAccepted, capAccepted, saveAcceptedSoon, markShown, markAccepted, capLearned, loadLearned, flushLearnedWrite, flushStores, scheduleLearnedWrite, learnFromText, sessionTexts, sessionTokens, sessionSendCount }
+  return {
+    markShown, markAccepted, learnFromText, flushStores,
+    learnedMap, acceptedMap, learnedTexts, acceptedTexts, acceptedStatOf, acceptedLayerTotals,
+    adoptPopularity, mergePopularity, mergeLearned, sessionSnapshot,
+  }
 })
 
 /* ---- src/client/dictionary.js ---- */
@@ -1004,9 +1125,8 @@ GC.define("dictionary", function (require) {
   'use strict'
   const { API_BASE, LS_CUSTOM, NS } = require('constants')
   const { normalizeText, buildIndex, directionCandidates, detectDirection } = require('engine')
-  const { acceptedStore } = require('stores')
-  const { sessionTokens, sessionSendCount, learnedStore } = require('stores')
-  const { messageOf, markIndexDirty, takeIndexDirty, dispatchDictsChanged } = require('runtime')
+  const stores = require('stores')
+  const { messageOf, markIndexDirty, takeIndexDirty } = require('runtime')
 let builtinDicts = { version: 1, nouns: [], constraints: [], commands: [] }
 let indexCache = null
 
@@ -1103,17 +1223,18 @@ function customCandidates() {
 }
 
 function sessionDirectionEntries() {
-  if (dirEntryCacheKey === sessionSendCount && dirEntryCache !== null) return dirEntryCache
+  const session = stores.sessionSnapshot()
+  if (dirEntryCacheKey === session.sendCount && dirEntryCache !== null) return dirEntryCache
   const dirs = builtinDicts !== null && typeof builtinDicts === 'object' ? builtinDicts.directions : null
-  dirEntryCache = directionCandidates(dirs, sessionTokens, sessionSendCount)
-  const direction = dirs !== null && dirs !== undefined ? detectDirection(dirs, sessionTokens) : null
+  dirEntryCache = directionCandidates(dirs, session.tokens, session.sendCount)
+  const direction = dirs !== null && dirs !== undefined ? detectDirection(dirs, session.tokens) : null
   dirInfoCache = direction === null ? null : {
     name: direction.name,
     stageHint: direction.nextStage !== null && direction.nextStage !== undefined && Array.isArray(direction.nextStage.suggest)
       ? direction.nextStage.suggest.join('；')
       : '',
   }
-  dirEntryCacheKey = sessionSendCount
+  dirEntryCacheKey = session.sendCount
   return dirEntryCache
 }
 
@@ -1134,7 +1255,7 @@ function getDirectionInfo() {
 
 function getIndex() {
   if (takeIndexDirty()) {
-    indexCache = buildIndex(builtinDicts, learnedStore)
+    indexCache = buildIndex(builtinDicts, stores.learnedMap())
   }
   return indexCache
 }
@@ -1162,16 +1283,7 @@ function fetchDicts() {
       if (data.directions !== undefined && data.directions !== null && typeof data.directions === 'object') builtinDicts.directions = data.directions
       /* 社区包热度: 只初始化本地没有的条目, 本人的接受记录优先 */
       const popularity = data.popularity !== undefined && data.popularity !== null && typeof data.popularity === 'object' && !Array.isArray(data.popularity) ? data.popularity : null
-      if (popularity !== null) {
-        for (const entry of Object.entries(popularity)) {
-          const norm = normalizeText(entry[0])
-          if (norm === '' || acceptedStore[norm] !== undefined) continue
-          const stat = entry[1]
-          if (stat === null || typeof stat !== 'object') continue
-          acceptedStore[norm] = { shown: Number(stat.shown) || 0, accepted: Number(stat.accepted) || 0, layer: 'pack', last: 0 }
-        }
-        markIndexDirty()
-      }
+      if (popularity !== null) stores.adoptPopularity(popularity)
       window.dispatchEvent(new Event(NS + ':dicts'))
     }).catch((error) => {
       console.warn('[dsh-ghost-completion] builtin dictionary fetch failed, falling back to an empty one: ' + messageOf(error))
@@ -1195,7 +1307,6 @@ GC.define("config", function (require) {
   const {
     NS, LS_KEYS, LS_MODEL, LS_ROUTE, LS_FALLBACK, LS_LAYERS, LS_ENABLED,
   } = require('constants')
-  const runtime = require('runtime')
 const KEY_CHOICES = [
   { value: 'Tab', label: 'Tab' },
   { value: 'Ctrl+Space', label: 'Ctrl + 空格' },
@@ -1366,6 +1477,11 @@ function describeKeys(shortcuts, spec) {
   function setShortcutsRef(service) { shortcutsRef = service }
 
   /** Master switch: localStorage '0' disables the whole overlay. */
+/** Master switch: persist the overlay on/off state. */
+  function writeEnabled(on) {
+    try { localStorage.setItem(LS_ENABLED, on ? '1' : '0') } catch (error) { void error }
+  }
+
   function readEnabled() {
     try {
       return localStorage.getItem(LS_ENABLED) !== '0'
@@ -1378,7 +1494,7 @@ function describeKeys(shortcuts, spec) {
   return {
     KEY_CHOICES, DISMISS_CHOICES, LAYER_DEFS, currentKeyConfig, getLayerConfig,
     getShortcutsRef, setShortcutsRef, saveKeyConfig, layerOn, saveLayerConfig,
-    readEnabled, readModelEnabled, writeModelEnabled, readFallbackEnabled, writeFallbackEnabled,
+    readEnabled, writeEnabled, readModelEnabled, writeModelEnabled, readFallbackEnabled, writeFallbackEnabled,
     loadRouteConfig, saveRouteConfig, keyMatches, specToBinding, describeKeys,
   }
 })
@@ -1386,13 +1502,11 @@ function describeKeys(shortcuts, spec) {
 /* ---- src/client/bridge.js ---- */
 GC.define("bridge", function (require) {
   'use strict'
-  const { NS, ACCEPTED_CAP, LEARNED_CAP } = require('constants')
-  const { normalizeText } = require('engine')
+  const { NS } = require('constants')
   const runtime = require('runtime')
   const dictionary = require('dictionary')
   const stores = require('stores')
   const { harvestTranscriptFrom } = require('context')
-  const { acceptedStore, learnedStore, capAccepted, capLearned, saveAcceptedSoon, scheduleLearnedWrite } = stores
   const { diagState, suggestDiag, refs } = runtime
 /* ---- 个人词包导出/导入 (数据飞轮的个人层/社区层最小通道) ----
    控制台入口: window.__ghostCompletion.exportPack() 下载 ghost-pack.json;
@@ -1406,8 +1520,8 @@ function exportPack() {
       generator: NS,
       exportedAt: new Date().toISOString(),
       dicts: dictionary.getBuiltinDicts(),
-      popularity: acceptedStore,
-      learned: learnedStore,
+      popularity: stores.acceptedMap(),
+      learned: stores.learnedMap(),
     }
     const blob = new Blob([JSON.stringify(pack, null, 2)], { type: 'application/json' })
     const url = URL.createObjectURL(blob)
@@ -1430,40 +1544,8 @@ async function importPack(source) {
     const text = typeof source === 'string' ? source : (source !== undefined && source !== null && typeof source.text === 'function' ? await source.text() : '')
     const pack = JSON.parse(text)
     if (pack === null || typeof pack !== 'object' || Array.isArray(pack)) return false
-    const incomingPop = pack.popularity !== undefined && pack.popularity !== null && typeof pack.popularity === 'object' && !Array.isArray(pack.popularity) ? pack.popularity : {}
-    for (const entry of Object.entries(incomingPop)) {
-      const key = normalizeText(entry[0])
-      if (key === '') continue
-      const incoming = entry[1]
-      if (incoming === null || typeof incoming !== 'object') continue
-      const shown = Number(incoming.shown) || 0
-      const accepted = Number(incoming.accepted) || 0
-      const stat = acceptedStore[key]
-      if (stat === undefined) acceptedStore[key] = { shown, accepted, layer: 'pack', last: 0 }
-      else {
-        stat.shown = Math.max(stat.shown, shown)
-        stat.accepted = Math.max(stat.accepted, accepted)
-      }
-    }
-    const incomingLearned = pack.learned !== undefined && pack.learned !== null && typeof pack.learned === 'object' && !Array.isArray(pack.learned) ? pack.learned : {}
-    for (const entry of Object.entries(incomingLearned)) {
-      const key = entry[0]
-      const incoming = entry[1]
-      if (typeof key !== 'string' || key === '' || incoming === null || typeof incoming !== 'object') continue
-      const count = Number(incoming.count) || 0
-      const last = Number(incoming.last) || 0
-      const stat = learnedStore[key]
-      if (stat === undefined) learnedStore[key] = { count, last }
-      else {
-        stat.count = Math.max(stat.count, count)
-        stat.last = Math.max(stat.last, last)
-      }
-    }
-    capAccepted(acceptedStore, ACCEPTED_CAP)
-    capLearned(learnedStore, LEARNED_CAP)
-    runtime.markIndexDirty()
-    saveAcceptedSoon()
-    scheduleLearnedWrite()
+    stores.mergePopularity(pack.popularity)
+    stores.mergeLearned(pack.learned)
     window.dispatchEvent(new Event(NS + ':dicts'))
     return true
   } catch (error) {
@@ -1506,22 +1588,21 @@ GC.define("settings-card", function (require) {
   'use strict'
   const React = require('react')
   const E = React.createElement
-  const { NS, API_BASE, LS_ENABLED, SETTINGS_KEY } = require('constants')
+  const { NS, API_BASE } = require('constants')
   const { normalizeText } = require('engine')
-  const runtime = require('runtime')
   const config = require('config')
   const dictionary = require('dictionary')
   const stores = require('stores')
   const { currentSessionId } = require('context')
   const {
-    readEnabled, readModelEnabled, writeModelEnabled, readFallbackEnabled, writeFallbackEnabled,
+    readEnabled, writeEnabled, readModelEnabled, writeModelEnabled, readFallbackEnabled, writeFallbackEnabled,
     layerOn, saveLayerConfig, describeKeys, loadRouteConfig, saveRouteConfig,
     LAYER_DEFS, KEY_CHOICES, DISMISS_CHOICES, saveKeyConfig,
   } = config
   const { saveCustomEntries, parseImportText } = dictionary
 function GhostSettingsCard(props) {
   const React2 = React
-  const [tick, setTick] = React2.useState(0)
+  const [, setTick] = React2.useState(0)
   const [query, setQuery] = React2.useState('')
   const [layer, setLayer] = React2.useState('all')
   const [routeSel, setRouteSel] = React2.useState(loadRouteConfig())
@@ -1594,17 +1675,10 @@ function GhostSettingsCard(props) {
   const constraints = Array.isArray(dicts.constraints) ? dicts.constraints : []
   const commands = Array.isArray(dicts.commands) ? dicts.commands : []
   const domains = dicts.directions !== undefined && dicts.directions !== null && Array.isArray(dicts.directions.domains) ? dicts.directions.domains : []
-  const learnedKeys = Object.keys(stores.learnedStore)
-  const acceptedKeys = Object.keys(stores.acceptedStore)
+  const learnedKeys = stores.learnedTexts()
+  const acceptedKeys = stores.acceptedTexts()
   /* 每层实测数据: 展示 / 接受 / 接受率(用于开关旁的决策依据) */
-  const layerStats = {}
-  for (const stat of Object.values(stores.acceptedStore)) {
-    if (stat === null || typeof stat !== 'object') continue
-    const key = typeof stat.layer === 'string' ? stat.layer : 'unknown'
-    const row = layerStats[key] || (layerStats[key] = { shown: 0, accepted: 0 })
-    row.shown += Number(stat.shown) || 0
-    row.accepted += Number(stat.accepted) || 0
-  }
+  const layerStats = stores.acceptedLayerTotals()
 
   const textOf = (entry) => (typeof entry === 'string' ? entry : (entry !== null && typeof entry === 'object' && typeof entry.text === 'string' ? entry.text : ''))
   const rows = []
@@ -1620,7 +1694,7 @@ function GhostSettingsCard(props) {
   pushRows(commands, '内置·指令')
   for (const entry of dictionary.getCustomEntries()) rows.push({ text: entry.text, source: '外部导入' })
   for (const key of learnedKeys) rows.push({ text: key, source: '个人学习' })
-  const statsOf = (text) => stores.acceptedStore[normalizeText(text)] || null
+  const statsOf = (text) => stores.acceptedStatOf(text)
   const filter = layer === 'all' ? null : layer
   const q = query.trim().toLowerCase()
   const filtered = rows.filter((row) => {
@@ -1779,7 +1853,7 @@ function GhostSettingsCard(props) {
         E('input', {
           type: 'checkbox',
           checked: enabled,
-          onChange: (ev) => { try { localStorage.setItem(LS_ENABLED, ev.target.checked ? '1' : '0') } catch (error) { void error } window.dispatchEvent(new Event(NS + ':dicts')); force((n) => n + 1) },
+          onChange: (ev) => { writeEnabled(ev.target.checked); window.dispatchEvent(new Event(NS + ':dicts')); force((n) => n + 1) },
         }),
         '启用幽灵补全',
       ),
@@ -1940,7 +2014,7 @@ GC.define("overlay", function (require) {
   const tm = require('text-model')
   const { buildTextModel, caretCharOffset, rangeAtOffset, modelTextSlice, collectTextNodes } = tm
   const stores = require('stores')
-  const { learnedStore, acceptedStore, markShown, markAccepted, learnFromText, sessionTexts, sessionSendCount, flushStores } = stores
+  const { markShown, markAccepted, learnFromText, flushStores } = stores
   const dictionary = require('dictionary')
   const { getIndex, customCandidates, sessionDirectionEntries, getDirectionInfo } = dictionary
   const config = require('config')
@@ -1948,7 +2022,7 @@ GC.define("overlay", function (require) {
   const context = require('context')
   const { harvestTranscriptFrom, routeForRequest, currentSessionId, conversationRunning } = context
   const runtime = require('runtime')
-  const { messageOf, diagState, suggestDiag, refs, markIndexDirty } = runtime
+  const { diagState, suggestDiag, refs, markIndexDirty } = runtime
 /* ======================================================================
    GhostLayer — the overlay seat. Renders a display:none holder (the real
    ghost is a position:fixed span parked at the caret rect) and does all
@@ -1987,7 +2061,6 @@ function mountGhostLayer() {
   let suggestWatch = 0
   let suggestSeq = 0
   let lastSuggestKey = ''
-  let wasRunning = false
   let round = null               /* TAB cycling state: {list, index, start, end, inserted} */
   let lastCands = []
   let lastCaretOffset = -1       /* char offset of the caret in editor plain text */
@@ -2025,160 +2098,6 @@ function mountGhostLayer() {
     if (found === null || found === undefined) return null
     if (typeof found.isContentEditable !== 'boolean' || found.isContentEditable === false) return null
     return found
-  }
-
-  /* Editor plain-text model: the offsets below count TEXT-NODE characters
-     only (no synthetic block newlines), so token matching on the tail and
-     offset→Range conversion stay mutually consistent. */
-
-  /* placeholder 是渲染在 contenteditable 内部的灰色文字, 不是用户内容:
-     不排除它, "输入框为空"永远不成立, 回合建议也就永远不触发。 */
-  function isPlaceholderNode(node) {
-    try {
-      let element = node.parentElement
-      if (element === null || element === undefined) {
-        element = node.parentNode !== null && node.parentNode.nodeType === 1 ? node.parentNode : null
-      }
-      if (element === null) return false
-      return element.closest('[data-composer-placeholder], [class*="placeholder"], [class*="Placeholder"]') !== null
-    } catch (error) {
-      void error
-      return false
-    }
-  }
-
-  function collectTextNodes(root) {
-    const out = []
-    try {
-      const walker = document.createTreeWalker(root, window.NodeFilter ? window.NodeFilter.SHOW_TEXT : 4, null, false)
-      let current = walker.nextNode()
-      while (current !== null) {
-        if (isPlaceholderNode(current) === false) out.push(current)
-        current = walker.nextNode()
-      }
-    } catch (error) {
-      void error
-    }
-    return out
-  }
-
-  /* 文本模型: 文本节点之外, 还要把 <br> 和块级元素边界计成换行。
-     否则换行后的光标偏移会映射回上一行 —— 表现为"换行后没预测、
-     预测还停在换行前、Tab 把文字插到上一行"。 */
-  function buildTextModel(editor) {
-    const atoms = []
-    const boundaryOf = new Map()
-    let total = 0
-    const boundaryList = (element) => {
-      let list = boundaryOf.get(element)
-      if (list === undefined) {
-        list = new Array(element.childNodes.length + 1).fill(0)
-        boundaryOf.set(element, list)
-      }
-      return list
-    }
-    const pushText = (node) => {
-      const len = node.data.length
-      if (len === 0) return
-      atoms.push({ kind: 'text', node, start: total, end: total + len })
-      total += len
-    }
-    const pushBreak = (parent, index, after) => {
-      atoms.push({ kind: 'break', parent, index, after: after === undefined ? null : after, start: total, end: total + 1 })
-      total += 1
-    }
-    const walk = (element) => {
-      const list = boundaryList(element)
-      const children = element.childNodes
-      for (let i = 0; i < children.length; i++) {
-        const child = children[i]
-        if (child.nodeType === 3) {
-          list[i] = total
-          pushText(child)
-          continue
-        }
-        if (child.nodeType !== 1) continue
-        if (isPlaceholderNode(child)) continue
-        if (child.tagName === 'BR') {
-          list[i] = total
-          pushBreak(element, i + 1)
-          continue
-        }
-        let display = 'block'
-        try { display = window.getComputedStyle(child).display } catch (error) { void error }
-        const isBlock = display !== 'inline' && display !== 'inline-block' && display !== 'contents' && display !== 'none'
-        if (!isBlock) {
-          list[i] = total
-          walk(child)
-          continue
-        }
-        /* 块级子节点前先补一个换行(与上一行分隔), 边界值取换行之后,
-           这样光标落在块首时映射到"新行的开头"。 */
-        if (total > 0) pushBreak(element, i, { parent: child, index: 0 })
-        list[i] = total
-        /* Lexical 的空白行是 <p><br></p>: 只算一个换行, 否则偏移会漂移 */
-        const emptyLine = child.childNodes.length === 1 && child.firstChild !== null && child.firstChild.nodeName === 'BR'
-        if (emptyLine) {
-          const blockList = boundaryList(child)
-          blockList[0] = total
-          blockList[1] = total
-          continue
-        }
-        walk(child)
-      }
-      list[children.length] = total
-    }
-    walk(editor)
-    return { atoms, boundaryOf, total }
-  }
-
-  /* 光标 -> 纯文本偏移(含换行); -1 表示不在编辑器文本模型内 */
-  function caretCharOffset(model, range) {
-    const container = range.startContainer
-    const offset = range.startOffset
-    if (container.nodeType === 3) {
-      for (const atom of model.atoms) {
-        if (atom.kind === 'text' && atom.node === container) {
-          return atom.start + Math.min(offset, atom.node.data.length)
-        }
-      }
-      return -1
-    }
-    if (container.nodeType === 1) {
-      const list = model.boundaryOf.get(container)
-      if (list !== undefined && offset >= 0 && offset < list.length) return list[offset]
-      return model.total
-    }
-    return -1
-  }
-
-  /* 纯文本偏移 -> 编辑器内的折叠 Range(换行原子映射到相邻边界) */
-  function rangeAtOffset(editor, model, charOffset) {
-    const range = document.createRange()
-    const offset = Math.max(0, Math.min(charOffset, model.total))
-    for (const atom of model.atoms) {
-      if (offset < atom.start || offset > atom.end) continue
-      if (atom.kind === 'text') {
-        range.setStart(atom.node, Math.max(0, Math.min(offset - atom.start, atom.node.data.length)))
-      } else if (offset >= atom.end && atom.after !== null && atom.after !== undefined) {
-        /* 正好在换行之后: 落到下一段开头, 而不是上一段末尾 */
-        range.setStart(atom.after.parent, Math.min(atom.after.index, atom.after.parent.childNodes.length))
-      } else {
-        range.setStart(atom.parent, Math.min(atom.index, atom.parent.childNodes.length))
-      }
-      range.setEnd(range.startContainer, range.startOffset)
-      return range
-    }
-    const last = model.atoms[model.atoms.length - 1]
-    if (last !== undefined) {
-      if (last.kind === 'text') range.setStart(last.node, last.node.data.length)
-      else if (last.after !== null && last.after !== undefined) range.setStart(last.after.parent, Math.min(last.after.index, last.after.parent.childNodes.length))
-      else range.setStart(last.parent, Math.min(last.index, last.parent.childNodes.length))
-    } else {
-      range.setStart(editor, 0)
-    }
-    range.setEnd(range.startContainer, range.startOffset)
-    return range
   }
 
   /* 光标矩形: 折叠 Range 在空段落里常返回全 0(没有文本可布局),
@@ -2651,8 +2570,8 @@ function mountGhostLayer() {
             fallback: readFallbackEnabled() ? 'same-provider' : 'none',
             hints: lastHints,
             transcript,
-            recent: sessionTexts.slice(-3),
-            fresh: sessionSendCount <= 0,
+            recent: stores.sessionSnapshot().texts.slice(-3),
+            fresh: stores.sessionSnapshot().sendCount <= 0,
             direction: getDirectionInfo(),
           },
         }),
@@ -2808,7 +2727,7 @@ function mountGhostLayer() {
     const before = modelTextSlice(model, 0, at)
     /* 方向层候选排最前 + 飞轮质量重排: 与词库重复的条目由 complete 去重
        时保留方向层的 weight 1, 接受过 personal stats 的条目跨层冒泡 */
-    const cands = complete(customCandidates().concat(sessionDirectionEntries()).concat(applyQuality(getIndex(), acceptedStore)), before, before.length)
+    const cands = complete(customCandidates().concat(sessionDirectionEntries()).concat(applyQuality(getIndex(), stores.acceptedMap())), before, before.length)
       .filter((cand) => layerOn(cand.layer) !== false)
     lastCands = cands
     if (cands.length === 0) {
@@ -2861,19 +2780,6 @@ function mountGhostLayer() {
     if (shownToken !== null) markShown(tokenText + cands[0].insert, cands[0].layer)
     lastHints = cands.slice(0, 3).map((entry) => tokenText + entry.insert)
     schedulePredict(before, at, 250) /* 短停顿即请求模型, 词库候选作为正向约束 */
-  }
-
-  function modelTextSlice(model, start, end) {
-    let out = ''
-    for (const atom of model.atoms) {
-      if (atom.end <= start) continue
-      if (atom.start >= end) break
-      if (atom.kind === 'break') { out += '\n'; continue }
-      const from = Math.max(0, start - atom.start)
-      const to = Math.min(atom.node.data.length, end - atom.start)
-      out += atom.node.data.slice(from, to)
-    }
-    return out
   }
 
   function scheduleRecalc() {

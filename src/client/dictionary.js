@@ -2,9 +2,8 @@ GC.define("dictionary", function (require) {
   'use strict'
   const { API_BASE, LS_CUSTOM, NS } = require('constants')
   const { normalizeText, buildIndex, directionCandidates, detectDirection } = require('engine')
-  const { acceptedStore } = require('stores')
-  const { sessionTokens, sessionSendCount, learnedStore } = require('stores')
-  const { messageOf, markIndexDirty, takeIndexDirty, dispatchDictsChanged } = require('runtime')
+  const stores = require('stores')
+  const { messageOf, markIndexDirty, takeIndexDirty } = require('runtime')
 let builtinDicts = { version: 1, nouns: [], constraints: [], commands: [] }
 let indexCache = null
 
@@ -101,17 +100,18 @@ function customCandidates() {
 }
 
 function sessionDirectionEntries() {
-  if (dirEntryCacheKey === sessionSendCount && dirEntryCache !== null) return dirEntryCache
+  const session = stores.sessionSnapshot()
+  if (dirEntryCacheKey === session.sendCount && dirEntryCache !== null) return dirEntryCache
   const dirs = builtinDicts !== null && typeof builtinDicts === 'object' ? builtinDicts.directions : null
-  dirEntryCache = directionCandidates(dirs, sessionTokens, sessionSendCount)
-  const direction = dirs !== null && dirs !== undefined ? detectDirection(dirs, sessionTokens) : null
+  dirEntryCache = directionCandidates(dirs, session.tokens, session.sendCount)
+  const direction = dirs !== null && dirs !== undefined ? detectDirection(dirs, session.tokens) : null
   dirInfoCache = direction === null ? null : {
     name: direction.name,
     stageHint: direction.nextStage !== null && direction.nextStage !== undefined && Array.isArray(direction.nextStage.suggest)
       ? direction.nextStage.suggest.join('；')
       : '',
   }
-  dirEntryCacheKey = sessionSendCount
+  dirEntryCacheKey = session.sendCount
   return dirEntryCache
 }
 
@@ -132,7 +132,7 @@ function getDirectionInfo() {
 
 function getIndex() {
   if (takeIndexDirty()) {
-    indexCache = buildIndex(builtinDicts, learnedStore)
+    indexCache = buildIndex(builtinDicts, stores.learnedMap())
   }
   return indexCache
 }
@@ -160,16 +160,7 @@ function fetchDicts() {
       if (data.directions !== undefined && data.directions !== null && typeof data.directions === 'object') builtinDicts.directions = data.directions
       /* 社区包热度: 只初始化本地没有的条目, 本人的接受记录优先 */
       const popularity = data.popularity !== undefined && data.popularity !== null && typeof data.popularity === 'object' && !Array.isArray(data.popularity) ? data.popularity : null
-      if (popularity !== null) {
-        for (const entry of Object.entries(popularity)) {
-          const norm = normalizeText(entry[0])
-          if (norm === '' || acceptedStore[norm] !== undefined) continue
-          const stat = entry[1]
-          if (stat === null || typeof stat !== 'object') continue
-          acceptedStore[norm] = { shown: Number(stat.shown) || 0, accepted: Number(stat.accepted) || 0, layer: 'pack', last: 0 }
-        }
-        markIndexDirty()
-      }
+      if (popularity !== null) stores.adoptPopularity(popularity)
       window.dispatchEvent(new Event(NS + ':dicts'))
     }).catch((error) => {
       console.warn('[dsh-ghost-completion] builtin dictionary fetch failed, falling back to an empty one: ' + messageOf(error))
