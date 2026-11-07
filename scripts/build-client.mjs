@@ -100,7 +100,7 @@ window.__ModuleLoader__.load({
       return { define, require }
     })()
 
-${parts.map((part) => part.replace(/^(?=.)/gm, '    ')).join('\n\n')}
+${parts.join('\n\n')}
 
     return GC.require('entry')
   },

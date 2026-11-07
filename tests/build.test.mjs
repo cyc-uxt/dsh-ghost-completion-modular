@@ -24,9 +24,8 @@ test('the bundle registers every module exactly once', () => {
 test('the browser bundle inlines the shared engine instead of a copy', () => {
   const artifact = readFileSync(new URL('../src/client.js', import.meta.url), 'utf8')
   const engine = readFileSync(new URL('../src/shared/engine.js', import.meta.url), 'utf8')
-  /* The build strips `export ` and indents the inlined block by four spaces. */
+  /* The build strips `export ` and inlines the block unchanged. */
   const inlined = engine.replace(/^export\s+/gm, '').trimEnd()
-    .split('\n').map((line) => (line === '' ? '' : '    ' + line)).join('\n')
   assert.ok(artifact.includes(inlined), 'engine body drifted from src/shared/engine.js')
 })
 
