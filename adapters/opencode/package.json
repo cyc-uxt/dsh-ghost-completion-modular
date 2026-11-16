@@ -1,0 +1,23 @@
+{
+  "name": "opencode-ghost-completion",
+  "version": "0.9.0",
+  "description": "OpenCode 插件：自动挂载 Ghost Completion 的本地词库 MCP server，并加一个 /ghost 命令。",
+  "type": "module",
+  "license": "AGPL-3.0-or-later",
+  "exports": {
+    ".": "./index.js"
+  },
+  "files": [
+    "index.js",
+    "README.md"
+  ],
+  "dependencies": {
+    "@opencode/plugin": "latest"
+  },
+  "keywords": [
+    "opencode",
+    "plugin",
+    "completion",
+    "mcp"
+  ]
+}

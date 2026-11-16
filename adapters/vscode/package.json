@@ -1,0 +1,53 @@
+{
+  "name": "ghost-completion-vscode",
+  "displayName": "Ghost Completion",
+  "description": "编辑器内联补全：本地词库（名词 / 提示词约束 / 斜杠指令），走 InlineCompletionItemProvider 的原生 ghost text。",
+  "version": "0.9.0",
+  "publisher": "cyc-uxt",
+  "license": "AGPL-3.0-or-later",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "main": "./src/extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "ghostCompletion.stats",
+        "title": "Ghost Completion: 显示词库规模"
+      }
+    ],
+    "configuration": {
+      "title": "Ghost Completion",
+      "properties": {
+        "ghostCompletion.enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "启用内联补全。"
+        },
+        "ghostCompletion.maxItems": {
+          "type": "number",
+          "default": 5,
+          "minimum": 1,
+          "maximum": 10,
+          "description": "每次最多给出几条候选。"
+        }
+      }
+    }
+  },
+  "keywords": [
+    "completion",
+    "ghost-text",
+    "prompt",
+    "dsh"
+  ],
+  "files": [
+    "src",
+    "README.md"
+  ]
+}
