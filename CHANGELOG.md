@@ -3,6 +3,27 @@
 本插件的版本记录：每个版本解决了什么问题、新增了什么能力。
 格式参考 Keep a Changelog，版本号遵循语义化（`主.次.修订`）。
 
+## [0.10.0] — 2026-11-17 — 一键安装
+
+### 新增
+
+- **`scripts/install.mjs`**：零依赖安装器，默认 dry-run（只打印编号步骤与验证方法），
+  `--apply` 才执行「复制运行时文件 + 注册到 DSH profile」。有 `dsh` CLI 时走
+  `dsh plugin add`；没有时回退到 `pnpm --dir <profile> add link:<dir>`，
+  并在写盘前备份 profile 的 `package.json`（`package.json.bak-ghost-*`）。
+- `--target dsh|mcp|vscode|opencode|all`、`--profile`、`--dir`、`--json`、`--help`。
+- `bin` 暴露为 `ghost-completion-install`，可用
+  `npx -y github:cyc-uxt/dsh-ghost-completion-modular -- --profile <名字> --apply`。
+- README 新增「一键安装（AI 可直接执行）」：给自己的一行命令 + 可整段丢给 AI 的指令块
+  （含 dry-run 先行、成功判据、失败时不要乱改 profile 的约束）。
+- `tests/install.test.mjs` 5 条：参数解析、计划形状、缺 profile 时告警、
+  `--apply` 只复制运行时而不含 .git/tests、`--help`。
+
+### 修复
+
+- 复制实现改为显式递归：`fs.cpSync` 在 Windows + Node 24 上会触发原生崩溃
+  （STATUS_STACK_BUFFER_OVERRUN）。
+
 ## [0.9.0] — 2026-11-17 — 开源化与多端适配
 
 从「能用的私有插件」走向「可以被别人采用的插件」。

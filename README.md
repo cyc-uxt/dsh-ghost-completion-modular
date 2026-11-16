@@ -62,6 +62,52 @@ dsh plugin --profile <name> add <本目录路径>
 
 **怎么关**：设置页「开关 → 启用模型预测(整句)」关掉即可只保留本机词库；整页「启用幽灵补全」可完全停用。
 
+## 一键安装（AI 可直接执行）
+
+**给自己：一条命令**（默认 dry-run，只打印计划，不改任何文件）
+
+```bash
+npx -y github:cyc-uxt/dsh-ghost-completion-modular -- --profile desktop --apply
+```
+
+把 `desktop` 换成你的 profile 名字（`~/.dsh/profiles` 下的目录名）。想看计划就先去掉 `--apply`，
+或者加 `--json` 让输出可解析。执行前会备份 profile 的 `package.json`。
+
+**丢给 AI 的指令块**（连代码块一起复制）
+
+```text
+请在本机安装 Ghost Completion（DSH 输入框幽灵补全插件）。
+
+1. 先看计划，不要直接改文件：
+   npx -y github:cyc-uxt/dsh-ghost-completion-modular -- --profile <profile> --json
+   - 不知道 profile：看 ~/.dsh/profiles 下有哪些目录；只有一个就用它，多个就问我
+2. 确认计划里的「源目录 / 目标目录 / 注册命令」合理后再执行：
+   npx -y github:cyc-uxt/dsh-ghost-completion-modular -- --profile <profile> --apply
+3. 重启 DSH，然后验证：
+   curl -s http://127.0.0.1:<DSH端口>/dsh-ghost-completion/api/health
+   期望 ok=true、nouns=208、constraints=389、commands=38
+4. 失败就把命令输出和 health 返回贴给我，不要反复重试，也不要改我别的文件。
+
+约束：
+- 只允许改 ~/.dsh/profiles/<profile>/ 下的内容；package.json.bak-ghost-* 是备份，不要删
+- 没有 dsh CLI 时安装器会回退到 pnpm link；pnpm 也没有就停下来报告
+- 不要碰 ~/.dsh/profiles 下其它 profile
+```
+
+**只装某一端**
+
+| 目标 | 命令 | 做什么 |
+|---|---|---|
+| DSH 插件 | `... -- --target dsh --profile <名字> --apply` | 复制文件 + 注册 + 提示验证 |
+| MCP | `... -- --target mcp` | 打印 Claude Code / Codex / OpenCode 的配置片段 |
+| VS Code | `... -- --target vscode` | 打印扩展开发宿主的启动命令 |
+| OpenCode | `... -- --target opencode` | 打印 `plugins` 配置项 |
+| 全部 | `... -- --target all` | 以上全部 |
+
+```text
+npx -y github:cyc-uxt/dsh-ghost-completion-modular -- --help
+```
+
 ## 其它宿主
 
 词库与匹配算法是平台中立的，`adapters/` 把它们接到别的编辑器/CLI 上：
