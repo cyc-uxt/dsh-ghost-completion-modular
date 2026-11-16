@@ -66,3 +66,11 @@ test('--help exits cleanly and documents --apply', () => {
   assert.match(output, /--apply/)
   assert.match(output, /dry-run/)
 })
+
+test('mcp-only plans point at a server file that exists', () => {
+  const plan = buildPlan({ target: 'mcp', profile: '', dir: '', apply: false })
+  const step = plan.steps[0]
+  const match = /node "(.+?)"/.exec(step.command)
+  assert.ok(match !== null, 'mcp step must name a server file')
+  assert.ok(existsSync(match[1]), `referenced server does not exist: ${match[1]}`)
+})

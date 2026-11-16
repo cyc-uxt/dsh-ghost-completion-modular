@@ -128,10 +128,15 @@ export function buildPlan(options) {
     })
   }
 
+  /* 只装其它端时，用当前这份文件的位置；装了 DSH 才用稳定的目标目录。 */
+  const baseDir = targets.includes('dsh') ? dir : SOURCE_DIR
+  if (!targets.includes('dsh') && baseDir.includes('_npx')) {
+    warnings.push('当前从 npx 缓存运行：缓存清理后这里的路径会失效。建议先 --target dsh --apply 装到稳定目录，或 git clone 后使用。')
+  }
   if (targets.includes('mcp')) {
     steps.push({
       title: '接入 MCP（Claude Code / Codex / OpenCode 通用）',
-      command: `node "${path.join(dir, 'adapters', 'mcp', 'server.mjs')}"`,
+      command: `node "${path.join(baseDir, 'adapters', 'mcp', 'server.mjs')}"`,
       detail: 'stdio 传输；三种客户端的配置片段见 adapters/mcp/README.md',
       apply: false,
     })
@@ -139,7 +144,7 @@ export function buildPlan(options) {
   if (targets.includes('vscode')) {
     steps.push({
       title: 'VS Code 扩展',
-      command: `code --extensionDevelopmentPath="${path.join(dir, 'adapters', 'vscode')}"`,
+      command: `code --extensionDevelopmentPath="${path.join(baseDir, 'adapters', 'vscode')}"`,
       detail: '或在 VS Code 里打开该目录按 F5 运行扩展宿主',
       apply: false,
     })
@@ -147,7 +152,7 @@ export function buildPlan(options) {
   if (targets.includes('opencode')) {
     steps.push({
       title: 'OpenCode 插件',
-      command: `在 opencode.json 的 plugins 数组加入 "${path.join(dir, 'adapters', 'opencode')}"`,
+      command: `在 opencode.json 的 plugins 数组加入 "${path.join(baseDir, 'adapters', 'opencode')}"`,
       detail: '插件会自动挂载 MCP 并注册 /ghost 命令',
       apply: false,
     })
