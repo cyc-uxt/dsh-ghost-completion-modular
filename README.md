@@ -1,5 +1,7 @@
 # dsh-ghost-completion
 
+[![License: AGPL-3.0-or-later](https://img.shields.io/badge/License-AGPL--3.0--or--later-blue.svg)](LICENSE)
+
 DSH Web GUI 插件：聊天输入框的「幽灵补全」——Copilot 式淡色虚影，TAB 接受/切换候选。
 
 ## 能力
@@ -21,7 +23,7 @@ DSH Web GUI 插件：聊天输入框的「幽灵补全」——Copilot 式淡色
 - `src/shared/engine.js` 纯逻辑引擎（可单测；客户端构建时内联同一份代码）
 - `assets/`          内置词库与来源说明
 - `packs/`           社区词包目录（放入即用）
-- `tests/`           71 项回归（引擎/文本模型/词包/视角改写/回退/回显/构建/客户端冒烟）
+- `tests/`           78 项回归（引擎/文本模型/词包/视角改写/回退/回显/构建/架构守卫/客户端冒烟）
 - `docs/`            问题与改进汇总；`docs/MODULES.md` 是模块地图
 
 模块边界、依赖约定与「为什么客户端要构建」见 [docs/MODULES.md](docs/MODULES.md)。
@@ -30,7 +32,7 @@ DSH Web GUI 插件：聊天输入框的「幽灵补全」——Copilot 式淡色
 
 ```bash
 npm run build   # 改完 src/client/** 或 src/shared/engine.js 后重建 src/client.js
-npm test        # 71 条断言 + 客户端冒烟（含产物新鲜度检查）
+npm test        # 78 条断言 + 客户端冒烟（含产物新鲜度与架构守卫）
 ```
 
 宿主半是原生 ESM，改完不需要构建。
@@ -41,6 +43,28 @@ npm test        # 71 条断言 + 客户端冒烟（含产物新鲜度检查）
 dsh plugin --profile <name> add <本目录路径>
 ```
 
+## 隐私：会把什么发出去
+
+**词库补全完全在本机完成**，不联网、不产生模型调用。
+
+**模型整句预测 / 回合建议**会调用宿主配置的模型服务，每次请求包含：
+
+| 内容 | 来源 | 上限 |
+|---|---|---|
+| 你正在输入的前缀 | 输入框光标前的文本 | 400 字符（只取尾部） |
+| 最近对话 | 对话区最近 12 条 user/assistant 消息 | 每条 400 字符 |
+| 本会话最近 3 条输入 | 内存中保存的发送记录 | 每条 200 字符 |
+| 词库命中候选 | 本地词库 | 前 3 条 |
+| 会话标识 | 宿主 sessionId | — |
+
+发送目标：宿主 `llm` 服务（通常是你已配置的 provider，与助手本身使用的是同一个账户/额度）。插件不做任何额外上报，个人词库与接受统计只写本机 `localStorage`。
+
+**怎么关**：设置页「开关 → 启用模型预测(整句)」关掉即可只保留本机词库；整页「启用幽灵补全」可完全停用。
+
 ## 开源协议
 
-MIT
+[GNU Affero General Public License v3.0 or later](LICENSE)（`AGPL-3.0-or-later`）。
+
+这是一个 copyleft 协议：你可以自由使用、修改、分发，但**分发修改版时必须同样以 AGPL 开源**；如果把它作为网络服务提供给他人使用，也需要向使用者提供对应源码（第 13 条）。商业使用是允许的，只是不能闭源分发。
+
+词库中来自第三方语料的部分见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
