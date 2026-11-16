@@ -3,6 +3,31 @@
 本插件的版本记录：每个版本解决了什么问题、新增了什么能力。
 格式参考 Keep a Changelog，版本号遵循语义化（`主.次.修订`）。
 
+## [0.9.0] — 2026-11-17 — 开源化与多端适配
+
+从「能用的私有插件」走向「可以被别人采用的插件」。
+
+### 变更
+
+- **协议改为 AGPL-3.0-or-later**（原 MIT）：允许商用与修改，分发衍生版须同样开源；
+  作为网络服务提供时须向使用者提供源码（§13）。
+- 新增 LICENSE、THIRD_PARTY_NOTICES.md（prompts.chat CC0 / Prompt-Engineering-Guide MIT），
+  README 增加「隐私：会把什么发出去」，逐项列出请求里包含的文本与上限。
+
+### 新增
+
+- **MCP server**（dapters/mcp/server.mjs）：stdio + JSON-RPC，四个确定性工具
+  ghost_complete / ghost_dicts / ghost_direction / ghost_stats；Claude Code、
+  Codex CLI、OpenCode 通用，不联网、不调用模型。
+- **VS Code 扩展**（dapters/vscode）：InlineCompletionItemProvider，编辑器原生 ghost text。
+- **OpenCode 插件**（dapters/opencode）：ctx.mcp.transform 自动挂载 MCP，
+  并注册 /ghost 命令。
+- **词包分发底座**：scripts/pack.mjs（validate / index / new）+ packs/index.json 目录
+  + GET /api/packs + docs/PACKS.md。
+
+### 工具
+
+- 测试从 78 条增至 93 条：MCP 集成 7 条（真实 spawn 子进程）、适配器 4 条、词包工具 4 条。
 ## [0.8.0] — 2026-11-06 — 分层开关 + 回显修复
 
 依据真实埋点（1626 次展示 / 267 次接受 / 16.8%）重新配置默认值。

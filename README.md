@@ -21,9 +21,10 @@ DSH Web GUI 插件：聊天输入框的「幽灵补全」——Copilot 式淡色
 - `src/client/`      浏览器半模块：虚影状态机/文本模型/预测/建议/设置卡片/存储/配置
 - `src/client.js`    浏览器**产物**（`npm run build` 生成，勿手改）
 - `src/shared/engine.js` 纯逻辑引擎（可单测；客户端构建时内联同一份代码）
+- `adapters/`       其它宿主：`mcp/`（stdio MCP server）、`vscode/`（内联补全扩展）、`opencode/`（插件）
 - `assets/`          内置词库与来源说明
-- `packs/`           社区词包目录（放入即用）
-- `tests/`           78 项回归（引擎/文本模型/词包/视角改写/回退/回显/构建/架构守卫/客户端冒烟）
+- `packs/`           社区词包目录（放入即用；目录见 `packs/index.json`，格式见 [docs/PACKS.md](docs/PACKS.md)）
+- `tests/`           93 项回归（引擎/文本模型/词包/视角改写/回退/回显/构建/架构守卫/MCP/适配器/词包工具/客户端冒烟）
 - `docs/`            问题与改进汇总；`docs/MODULES.md` 是模块地图
 
 模块边界、依赖约定与「为什么客户端要构建」见 [docs/MODULES.md](docs/MODULES.md)。
@@ -32,7 +33,7 @@ DSH Web GUI 插件：聊天输入框的「幽灵补全」——Copilot 式淡色
 
 ```bash
 npm run build   # 改完 src/client/** 或 src/shared/engine.js 后重建 src/client.js
-npm test        # 78 条断言 + 客户端冒烟（含产物新鲜度与架构守卫）
+npm test        # 93 条断言 + 客户端冒烟（含产物新鲜度与架构守卫）
 ```
 
 宿主半是原生 ESM，改完不需要构建。
@@ -60,6 +61,18 @@ dsh plugin --profile <name> add <本目录路径>
 发送目标：宿主 `llm` 服务（通常是你已配置的 provider，与助手本身使用的是同一个账户/额度）。插件不做任何额外上报，个人词库与接受统计只写本机 `localStorage`。
 
 **怎么关**：设置页「开关 → 启用模型预测(整句)」关掉即可只保留本机词库；整页「启用幽灵补全」可完全停用。
+
+## 其它宿主
+
+词库与匹配算法是平台中立的，`adapters/` 把它们接到别的编辑器/CLI 上：
+
+| 宿主 | 目录 | 形态 | 状态 |
+|---|---|---|---|
+| Claude Code / Codex CLI / OpenCode | `adapters/mcp` | MCP server（stdio），4 个工具 | 可用，7 条集成测试 |
+| VS Code | `adapters/vscode` | InlineCompletionItemProvider（原生 ghost text） | 源码完整，需 F5 调试 |
+| OpenCode | `adapters/opencode` | 插件：自动挂载 MCP + `/ghost` 命令 | 按官方 V2 API 编写，未在真机实跑 |
+
+终端 TUI 没有内联 ghost text 的位置，所以那里是「工具/命令式补全」；真正的光标处虚影只有 DSH Web 与 VS Code 这类宿主能画。
 
 ## 开源协议
 

@@ -97,3 +97,25 @@ export function mergePacks(base, packs) {
   if (Object.keys(popularity).length > 0) merged.popularity = popularity
   return merged
 }
+
+/* ---- 词库市场：packs/index.json 是分发目录 ----
+   scripts/pack.mjs index 重新生成；这里只读，缺失时退化为「已加载的包列表」。 */
+const PACK_INDEX_PATH = path.join(PACKS_DIR, 'index.json')
+
+/** Catalog + load status for GET /api/packs. */
+export function packsCatalog() {
+  let catalog = null
+  try {
+    const parsed = JSON.parse(readFileSync(PACK_INDEX_PATH, 'utf8'))
+    if (parsed !== null && typeof parsed === 'object' && Array.isArray(parsed.packs)) catalog = parsed
+  } catch (error) {
+    void error /* 没有 index.json：仍然把已加载的包报出去 */
+  }
+  const loaded = loadPacks().map((entry) => entry.name)
+  return {
+    catalog: catalog === null ? [] : catalog.packs,
+    generatedAt: catalog === null ? null : (catalog.generatedAt ?? null),
+    rejected: catalog === null ? [] : (catalog.rejected ?? []),
+    loaded,
+  }
+}

@@ -1,0 +1,20 @@
+{
+  "schemaVersion": 1,
+  "generatedAt": "2026-11-16",
+  "packs": [
+    {
+      "file": "engineering-zh.json",
+      "name": "engineering-zh",
+      "description": "工程构建与优化类提示词(中文) — 可直接放进 packs/ 或导入设置页",
+      "license": "",
+      "homepage": "",
+      "entries": 46,
+      "counts": {
+        "nouns": 0,
+        "constraints": 46,
+        "commands": 0
+      }
+    }
+  ],
+  "rejected": []
+}

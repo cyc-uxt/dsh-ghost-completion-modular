@@ -8,6 +8,7 @@
  */
 import { ROUTE_PREFIX, PREDICT_BODY_LIMIT, PREDICT_MAX_PREFIX } from './constants.js'
 import { loadDicts } from './dicts.js'
+import { packsCatalog } from './packs.js'
 import { isLlmBound, resolveLlm } from './llm.js'
 import { currentRoute } from './route-picker.js'
 import { metricsSnapshot } from './metrics.js'
@@ -90,6 +91,10 @@ export async function handle(req, res) {
         } catch (error) { out.models[provider] = ['ERR: ' + (error instanceof Error ? error.message : String(error))] }
       }
       sendJson(res, 200, { ok: true, data: out })
+      return
+    }
+    if (req.method === 'GET' && pathname === ROUTE_PREFIX + '/packs') {
+      sendJson(res, 200, { ok: true, data: packsCatalog() })
       return
     }
     if (req.method === 'GET' && pathname === ROUTE_PREFIX + '/metrics') {
