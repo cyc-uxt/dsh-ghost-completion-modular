@@ -3,3 +3,17 @@ node_modules/
 *.tmp
 .DS_Store
 Thumbs.db
+
+# ---- local credentials: never commit ----
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.pfx
+*.secret
+id_rsa*
+id_ed25519*
+secrets.json
+credentials.json
+credentials.*.json
