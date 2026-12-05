@@ -1,4 +1,4 @@
-# dsh-ghost-completion
+# super-vibe-bot
 
 [![License: AGPL-3.0-or-later](https://img.shields.io/badge/License-AGPL--3.0--or--later-blue.svg)](LICENSE)
 
